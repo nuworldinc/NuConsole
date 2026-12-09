@@ -1,0 +1,30 @@
+name: Build NuConsole for Windows
+
+on:
+  workflow_dispatch:
+  push:
+
+jobs:
+  build-windows:
+    runs-on: windows-2022
+    steps:
+      - name: Check out the project
+        uses: actions/checkout@v4
+
+      - name: Get JUCE 8.0.4 (the project expects it beside the NuConsole folder)
+        shell: pwsh
+        run: git clone --depth 1 --branch 8.0.4 https://github.com/juce-framework/JUCE.git JUCE
+
+      - name: Build NuConsole (app + scanner helper, Release)
+        shell: pwsh
+        working-directory: NuConsole
+        run: ./build-windows.ps1
+
+      - name: Upload the Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: NuConsole-Windows
+          path: |
+            NuConsole/build-windows/NuConsole_artefacts/Release/NuConsole.exe
+            NuConsole/build-windows/NuConsole_artefacts/Release/NuConsoleScanner.exe
+            NuConsole/build-windows/NuConsole_artefacts/Release/vetted-plugins.txt
