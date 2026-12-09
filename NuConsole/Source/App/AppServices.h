@@ -54,6 +54,7 @@ struct ConsoleServices
     std::function<void()> namesChanged;    // a name plate was renamed
     std::function<void()> togglePrint;     // header/master PRINT pressed
     std::function<bool()> isPrinting;
+    std::function<void()> rescanPlugins;   // library RESCAN button -> live plug-in scan (wired by MainComponent)
 
     ChannelStrip* stripForId (int id) const
     {

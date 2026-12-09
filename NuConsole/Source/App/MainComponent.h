@@ -15,6 +15,7 @@
 //==============================================================================
 class MainComponent : public juce::Component,
                       public juce::AudioIODeviceCallback,
+                      public juce::ChangeListener,
                       private juce::Timer
 {
 public:
@@ -44,6 +45,22 @@ public:
     void showLibraryView();
     void showMixerView();
     void showSoundCheck();
+    void showAudioSettings();
+    bool isAudioSettingsVisible() const { return audioSettings != nullptr && audioSettings->isVisible(); }
+
+    // --- audio device management (Dec 9 pass, Finding 2) -------------------
+    // Device names across every available device type, input or output.
+    juce::StringArray availableDeviceNames (bool input) const;
+    juce::String currentDeviceName (bool input) const;
+    // Applies a device/buffer choice LIVE via setAudioDeviceSetup and
+    // persists it. bufferSize <= 0 keeps the current buffer.
+    bool applyDeviceChoice (const juce::String& inputName, const juce::String& outputName, int bufferSize);
+    // Sonny's auto-detect rule: an external interface, when present, is the
+    // main source — applied on startup and on every device-list change.
+    void applyAutoDevicePreference();
+    void changeListenerCallback (juce::ChangeBroadcaster*) override;
+    // Scans the standard VST3 folders off-thread and refreshes the library.
+    void startPluginScan();
     void showTemplateSaveDialog();
     bool isLibraryVisible() const { return library != nullptr && library->isVisible(); }
     bool isSoundCheckVisible() const { return soundCheck != nullptr && soundCheck->isVisible(); }
@@ -68,7 +85,7 @@ private:
     class RoundButton;
     std::unique_ptr<RoundButton> libraryBtn, printBtn, powerBtn;
     juce::Label printCaption;
-    juce::TextButton addBusBtn { "+ ADD BUS" }, soundCheckBtn { "SOUND CHECK" };
+    juce::TextButton addBusBtn { "+ ADD BUS" }, soundCheckBtn { "SOUND CHECK" }, audioSettingsBtn { "AUDIO SETTINGS" };
     juce::Label footerLabel;
     juce::Rectangle<int> pulseArea, headerArea;
 
@@ -80,7 +97,15 @@ private:
     // views + overlays
     std::unique_ptr<LibraryComponent> library;
     std::unique_ptr<SoundCheckComponent> soundCheck;
+    std::unique_ptr<AudioSettingsComponent> audioSettings;
     std::unique_ptr<TemplateSaveDialog> templateDialog;
+
+    // Saved audio device choice (audio-settings.xml in the app data dir).
+    juce::String savedInputDevice, savedOutputDevice;
+    int savedBufferSize = 0;
+    bool applyingDeviceSetup = false;   // guards the change-listener against our own switches
+    void loadAudioSettings();
+    void saveAudioSettings();
 
     struct EditorWindow;
     std::map<long long, std::unique_ptr<EditorWindow>> editorWindows;

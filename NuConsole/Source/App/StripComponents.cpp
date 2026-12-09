@@ -17,8 +17,14 @@ static void setupKnob (juce::Slider& s, double lo, double hi, double step)
     s.setSliderStyle (juce::Slider::RotaryVerticalDrag);
     s.setRange (lo, hi, step);
     s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-    s.setRotaryParameters (juce::MathConstants<float>::pi * 0.75f,
-                           juce::MathConstants<float>::pi * 2.25f, true);
+    // Symmetric about 12 o'clock (Dec 9 pass, Finding 7a): the old range
+    // (0.75pi -> 2.25pi) put the CENTRE of every knob pointing LEFT.
+    // BoardLookAndFeel::drawRotarySlider draws the pointer pointing UP at
+    // angle 0 and rotates it by start + pos * (end - start), so with
+    // -0.75pi -> +0.75pi: minimum points down-left, CENTRE points straight
+    // UP, maximum points down-right — for every rotary knob on the board.
+    s.setRotaryParameters (juce::MathConstants<float>::pi * -0.75f,
+                           juce::MathConstants<float>::pi * 0.75f, true);
 }
 
 //==============================================================================
@@ -47,23 +53,32 @@ void SlotButton::refresh (const InsertSlot& slot)
 
 void SlotButton::paint (juce::Graphics& g)
 {
+    // Whole-strip X-off (fix round 2026-12-09, Nia Item 3): every colour
+    // this bar paints is pulled toward the strip's dark off-state, so the
+    // insert bars read dead at a glance — per-component dimmed colours,
+    // not an overlay.
+    auto dimC = [this] (juce::Colour c) -> juce::Colour
+    {
+        return stripOff ? c.interpolatedWith (juce::Colour (0xff17171a), 0.74f).darker (0.18f) : c;
+    };
     auto area = getLocalBounds().toFloat().reduced (0.5f);
     const bool loaded = state == SlotState::Loaded;
     juce::Colour bg = juce::Colour (0xff17171a);
     if (loaded && ! bypassed) bg = juce::Colour (0xff1d2416);
+    bg = dimC (bg);
     juce::ColourGradient grad (bg.brighter (0.14f), area.getX(), area.getY(),
                                bg.darker (0.25f), area.getX(), area.getBottom(), false);
     g.setGradientFill (grad);
     g.fillRoundedRectangle (area, 4.0f);
     g.setColour (juce::Colours::black.withAlpha (0.65f));
     g.drawRoundedRectangle (area, 4.0f, 1.0f);
-    g.setColour (juce::Colours::white.withAlpha (0.10f));
+    g.setColour (juce::Colours::white.withAlpha (stripOff ? 0.03f : 0.10f));
     g.drawLine (area.getX() + 4.0f, area.getY() + 1.0f, area.getRight() - 4.0f, area.getY() + 1.0f, 1.0f);
 
     auto textArea = getLocalBounds().reduced (8, 2);
     if (state == SlotState::Empty)
     {
-        g.setColour (dimText());
+        g.setColour (dimC (dimText()));
         g.setFont (boldFont (13.0f));
         g.drawFittedText (title, textArea, juce::Justification::centred, 1);
         return;
@@ -73,6 +88,7 @@ void SlotButton::paint (juce::Graphics& g)
     juce::Colour dot = ledGreen();
     if (state == SlotState::Missing || state == SlotState::FailedBypassed) dot = amber();
     if (bypassed) dot = juce::Colour (0xff777777);
+    dot = dimC (dot);
     g.setColour (dot);
     g.fillEllipse (9.0f, getHeight() * 0.5f - 4.0f, 8.0f, 8.0f);
     if (state == SlotState::Loaded && ! bypassed)
@@ -84,16 +100,16 @@ void SlotButton::paint (juce::Graphics& g)
     auto textX = textArea.withX (22);
     if (sub.isEmpty())
     {
-        g.setColour (state == SlotState::Missing ? amber() : creamText());
+        g.setColour (dimC (state == SlotState::Missing ? amber() : creamText()));
         g.setFont (boldFont (13.5f));
         g.drawFittedText (title, textX, juce::Justification::centredLeft, 1);
     }
     else
     {
-        g.setColour (state == SlotState::Missing || state == SlotState::FailedBypassed ? amber() : creamText());
+        g.setColour (dimC (state == SlotState::Missing || state == SlotState::FailedBypassed ? amber() : creamText()));
         g.setFont (boldFont (13.0f));
         g.drawFittedText (title, textX.removeFromTop (getHeight() / 2), juce::Justification::bottomLeft, 1);
-        g.setColour (dimText().withAlpha (0.9f));
+        g.setColour (dimC (dimText()).withAlpha (0.9f));
         g.setFont (plainFont (9.5f));
         g.drawFittedText (sub, textX, juce::Justification::topLeft, 1);
     }
@@ -102,7 +118,7 @@ void SlotButton::paint (juce::Graphics& g)
     {
         // right-hand bypass hit zone marker (the small circle of the design)
         auto zone = juce::Rectangle<float> ((float) getWidth() - 24.0f, getHeight() * 0.5f - 7.0f, 14.0f, 14.0f);
-        g.setColour (bypassed ? amber() : dimText());
+        g.setColour (dimC (bypassed ? amber() : dimText()));
         g.drawEllipse (zone, 1.4f);
         if (bypassed) g.drawLine (zone.getX() + 2.0f, zone.getBottom() - 2.0f, zone.getRight() - 2.0f, zone.getY() + 2.0f, 1.4f);
     }
@@ -134,15 +150,27 @@ void FaderReadout::refresh()
     label.setText (ncreadout::formatDb (getDb()), juce::dontSendNotification);
 }
 
+void FaderReadout::setOffState (bool off)
+{
+    offState = off;
+    // The readout is part of the strip: on an X-off strip it reads as a
+    // powered-down LCD (muted grey-green), never the live bright green.
+    label.setColour (juce::Label::textColourId, off ? juce::Colour (0xff46604c) : lcdGreen());
+    repaint();
+}
+
 void FaderReadout::paint (juce::Graphics& g)
 {
     auto area = getLocalBounds().toFloat().reduced (0.5f);
-    g.setColour (lcdBg());
+    g.setColour (offState ? lcdBg().darker (0.35f) : lcdBg());
     g.fillRoundedRectangle (area, 3.0f);
-    g.setColour (gold().withAlpha (0.35f));
+    g.setColour (gold().withAlpha (offState ? 0.10f : 0.35f));
     g.drawRoundedRectangle (area, 3.0f, 1.0f);
-    g.setColour (juce::Colours::white.withAlpha (0.07f));
-    g.fillRoundedRectangle (area.withHeight (area.getHeight() * 0.45f), 3.0f);
+    if (! offState)
+    {
+        g.setColour (juce::Colours::white.withAlpha (0.07f));
+        g.fillRoundedRectangle (area.withHeight (area.getHeight() * 0.45f), 3.0f);
+    }
 }
 
 void FaderReadout::resized()
@@ -294,17 +322,18 @@ void InterfaceClusterComponent::paint (juce::Graphics& g)
     if (! geom.large)
     {
         // In-strip: the cluster is its own small panel on the strip.
-        drawBrushedPanel (g, area, panelDark(), 5.0f);
-        g.setColour (gold().withAlpha (0.55f));
+        drawBrushedPanel (g, area, stripOff ? panelDark().darker (0.4f) : panelDark(), 5.0f);
+        g.setColour (gold().withAlpha (stripOff ? 0.14f : 0.55f));
         g.drawRoundedRectangle (area, 5.0f, 1.0f);
     }
     // Large mode: the parent frame paints the brushed panel (the dedicated
     // locked-state screen) — the cluster itself fills it, no inner panel.
 
-    // gold INTERFACE plate
+    // gold INTERFACE plate — on an X-off strip the plate itself goes to a
+    // dead brushed grey (fix round 2026-12-09, Nia Item 3)
     auto plate = geom.plate;
-    drawMetalPlate (g, plate, gold());
-    g.setColour (juce::Colour (0xff3a2a05));
+    drawMetalPlate (g, plate, stripOff ? juce::Colour (0xff4c4c51) : gold());
+    g.setColour (stripOff ? juce::Colour (0xff242428) : juce::Colour (0xff3a2a05));
     g.setFont (boldFont (geom.plateFont));
     g.drawFittedText ("INTERFACE", plate.toNearestInt(), juce::Justification::centred, 1);
     drawScrew (g, plate.getX() + plate.getHeight() * 0.42f, plate.getCentreY(), plate.getHeight() * 0.17f);
@@ -336,11 +365,11 @@ void InterfaceClusterComponent::paint (juce::Graphics& g)
     g.drawFittedText ("GAIN", geom.labelGain, juce::Justification::centred, 1);
 
     // the plain note, exactly as designed, on its own lines
-    g.setColour (creamText().withAlpha (0.92f));
+    g.setColour (creamText().withAlpha (stripOff ? 0.32f : 0.92f));
     g.setFont (plainFont (geom.noteFont));
     g.drawFittedText (juce::String::fromUTF8 ("Set phantom & gain on your interface \u2014 this model doesn't let software control it."),
                       geom.note, juce::Justification::centredTop, 3);
-    g.setColour (goldText());
+    g.setColour (stripOff ? juce::Colour (0xff5c5c62) : goldText());
     g.setFont (boldFont (geom.doorFont));
     g.drawFittedText (juce::String::fromUTF8 ("APOLLO \u2014 NO CONTROL DOOR"),
                       geom.door, juce::Justification::centred, 1);
@@ -377,18 +406,34 @@ StripComponent::StripComponent (ConsoleServices& services, int id, StripKind k,
     };
     addAndMakeVisible (nameLabel);
 
-    if (kind == StripKind::Bus)
+    // --- Channel X (Dec 9, Finding 4): one button, same place on every
+    //     strip. On a FIXED strip it toggles the channel off/on (the strip
+    //     stays on the board, dark; one click restores it exactly). On an
+    //     ADDED BUS strip it removes the bus (the flow Sonny praised).
+    //     When the channel is off the X lights gold, so the reason the
+    //     strip is dark is obvious at a glance.
+    xBtn.setTooltip (kind == StripKind::Bus ? "Remove this bus"
+                                            : "Channel off / on — cut the whole channel");
+    stylePlateButton (xBtn, juce::Colour (0xff2a2a2e), dimText(), juce::Colour (0xff2a1e05));
+    xBtn.setColour (juce::TextButton::buttonOnColourId, gold());
+    xBtn.setClickingTogglesState (false);
+    xBtn.onClick = [this]
     {
-        removeBusBtn.setTooltip ("Remove this bus");
-        stylePlateButton (removeBusBtn, juce::Colour (0xff2a2a2e), dimText(), creamText());
-        removeBusBtn.onClick = [this]
+        if (kind == StripKind::Bus)
         {
             const int b = ncid::busIndex (stripId);
             svc.engine.removeBus (b);
             if (svc.layoutChanged) svc.layoutChanged();
-        };
-        addAndMakeVisible (removeBusBtn);
-    }
+            return;
+        }
+        if (auto* st = strip())
+        {
+            st->disabled = ! st->disabled.load();
+            applyDisabledState();
+            repaint();
+        }
+    };
+    addAndMakeVisible (xBtn);
 
     virtualTag.setText (juce::String::fromUTF8 ("\u25C6 VIRTUAL TRACK \u25C6"), juce::dontSendNotification);
     virtualTag.setFont (boldFont (9.5f));
@@ -402,12 +447,41 @@ StripComponent::StripComponent (ConsoleServices& services, int id, StripKind k,
     { inputSelector.addItem (juce::String::fromUTF8 ("MIC \u00B7 APOLLO IN 1"), 1); inputSelector.addItem (juce::String::fromUTF8 ("LINE \u00B7 APOLLO IN 1"), 2); }
     else if (kind == StripKind::Input)
     { inputSelector.addItem (juce::String::fromUTF8 ("LINE \u00B7 APOLLO IN 2"), 1); inputSelector.addItem (juce::String::fromUTF8 ("MIC \u00B7 APOLLO IN 2"), 2); }
-    else if (kind == StripKind::Playback) inputSelector.addItem (juce::String::fromUTF8 ("STEREO \u00B7 LINE 3/4"), 1);
-    else if (kind == StripKind::Virtual && stripId == ConsoleEngine::idxVirtual) inputSelector.addItem ("SOFTWARE RETURN", 1);
+    else if (kind == StripKind::Playback)
+    {
+        // MUSIC IN can take any stereo pair the device offers. Item id N
+        // (1-based) selects device input pair (2N-2, 2N-1); the engine
+        // default is LINE 3/4 (pair index 1, item id 2). Fix pass
+        // 2026-12-09: this selector previously held the single LINE 3/4
+        // item and had no onChange wiring at all — a dead control on
+        // Sonny's machine (he could not change the Music In source).
+        inputSelector.addItem (juce::String::fromUTF8 ("STEREO \u00B7 LINE 1/2"), 1);
+        inputSelector.addItem (juce::String::fromUTF8 ("STEREO \u00B7 LINE 3/4"), 2);
+        inputSelector.addItem (juce::String::fromUTF8 ("STEREO \u00B7 LINE 5/6"), 3);
+        inputSelector.addItem (juce::String::fromUTF8 ("STEREO \u00B7 LINE 7/8"), 4);
+    }
+    else if (kind == StripKind::Virtual && stripId == ConsoleEngine::idxVirtual) inputSelector.addItem ("TO YOUR DAW", 1);
     else if (kind == StripKind::Virtual) inputSelector.addItem ("DAW RETURN", 1);
     else if (kind == StripKind::Cue) inputSelector.addItem ("HEADPHONE FEED", 1);
     else inputSelector.addItem ("GROUP INPUT", 1);
-    inputSelector.setSelectedId (1, juce::dontSendNotification);
+    if (kind == StripKind::Playback)
+    {
+        inputSelector.onChange = [this]
+        {
+            if (auto* st = strip())
+            {
+                const int pair = juce::jlimit (0, 3, inputSelector.getSelectedId() - 1);
+                st->inputChannelA = pair * 2;
+                st->inputChannelB = pair * 2 + 1;
+            }
+        };
+        const int curPair = s != nullptr ? juce::jlimit (0, 3, s->inputChannelA.load() / 2) : 1;
+        inputSelector.setSelectedId (curPair + 1, juce::dontSendNotification);
+    }
+    else
+    {
+        inputSelector.setSelectedId (1, juce::dontSendNotification);
+    }
     addAndMakeVisible (inputSelector);
 
     // --- interface cluster (input strips, locked in P1)
@@ -586,31 +660,147 @@ void StripComponent::syncToggleStates()
 
 void StripComponent::updateFootText()
 {
+    // The foot plate IS the strip's output destination chooser (Dec 9 pass,
+    // Finding 3): a gold button, written in words, on every strip — never a
+    // knob (Finding 7b). It shows where the strip's main output goes.
     auto* st = strip(); if (st == nullptr) return;
-    if (kind == StripKind::Bus) { footBtn.setButtonText (juce::String::fromUTF8 ("\u2192 MASTER")); return; }
-    const int ob = st->outputBus.load();
-    if (ob < 0) footBtn.setButtonText (defaultFootText);
-    else if (auto* b = svc.engine.bus (ob)) footBtn.setButtonText ("TO " + b->name.toUpperCase());
-    else footBtn.setButtonText (defaultFootText);
+    const juce::String head = juce::String::fromUTF8 ("OUT \u2192 ");
+    const auto dest = (StripDest) st->outputDest.load();
+    juce::String text;
+    switch (dest)
+    {
+        case StripDest::Master:    text = head + "MASTER"; break;
+        case StripDest::Virtual12: text = head + "VIRTUAL 1/2"; break;
+        case StripDest::Virtual34: text = head + "VIRTUAL 3/4"; break;
+        case StripDest::CueMix:    text = head + "CUE MIX"; break;
+        case StripDest::Bus:
+            if (auto* b = svc.engine.bus (st->outputBus.load())) text = head + b->name.toUpperCase();
+            else text = head + "MASTER";
+            break;
+    }
+    footBtn.setButtonText (text);
+}
+
+juce::PopupMenu StripComponent::buildOutputDestMenu()
+{
+    // The legal destinations for THIS strip kind (anti-feedback rules in
+    // ChannelStrip.h): the cue strip never offers Cue Mix (disabled item
+    // with the reason, per Finding 5d's honesty rule); a bus strip never
+    // offers a bus; everyone else offers Master / Virtual 1/2 /
+    // Virtual 3/4 / Cue Mix / any added bus.
+    juce::PopupMenu menu;
+    auto* st = strip(); if (st == nullptr) return menu;
+    const auto cur = (StripDest) st->outputDest.load();
+    const bool isCue = kind == StripKind::Cue;
+    const bool isBus = kind == StripKind::Bus;
+    menu.addItem (1, "MASTER", true, cur == StripDest::Master);
+    menu.addItem (2, "VIRTUAL 1/2 (TO YOUR DAW)", true, cur == StripDest::Virtual12);
+    menu.addItem (3, "VIRTUAL 3/4", true, cur == StripDest::Virtual34);
+    if (isCue)
+        menu.addItem (4, juce::String::fromUTF8 ("CUE MIX \u2014 CAN'T ROUTE THE CUE MIX TO ITSELF"), false, false);
+    else
+        menu.addItem (4, "CUE MIX", true, cur == StripDest::CueMix);
+    if (isBus)
+    {
+        menu.addItem (5, juce::String::fromUTF8 ("BUS \u2014 A BUS ROUTES ONWARD TO MASTER, VIRTUAL OR CUE ONLY"), false, false);
+    }
+    else
+    {
+        if (svc.engine.getNumBuses() == 0)
+            menu.addItem (5, juce::String::fromUTF8 ("BUS \u2014 ADD A BUS FIRST"), false, false);
+        for (int b = 0; b < svc.engine.getNumBuses(); ++b)
+            if (auto* busStrip = svc.engine.bus (b))
+                menu.addItem (100 + b, busStrip->name.toUpperCase(), true,
+                              cur == StripDest::Bus && st->outputBus.load() == b);
+    }
+    return menu;
 }
 
 void StripComponent::showRouteMenu()
 {
-    auto* st = strip(); if (st == nullptr || kind == StripKind::Bus) return;
-    juce::PopupMenu menu;
-    menu.addItem (1, "STEREO MASTER", true, st->outputBus.load() < 0);
-    for (int b = 0; b < svc.engine.getNumBuses(); ++b)
-        if (auto* busStrip = svc.engine.bus (b))
-            menu.addItem (100 + b, "TO " + busStrip->name.toUpperCase(), true, st->outputBus.load() == b);
+    auto* st = strip(); if (st == nullptr) return;
+    auto menu = buildOutputDestMenu();
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (footBtn),
         [this] (int result)
         {
-            auto* s2 = strip(); if (s2 == nullptr) return;
-            if (result == 1) s2->outputBus = -1;
-            else if (result >= 100) s2->outputBus = result - 100;
+            auto* s2 = strip(); if (s2 == nullptr || result == 0) return;
+            if (result == 1)      { s2->outputDest = (int) StripDest::Master;    s2->outputBus = -1; }
+            else if (result == 2) { s2->outputDest = (int) StripDest::Virtual12; s2->outputBus = -1; }
+            else if (result == 3) { s2->outputDest = (int) StripDest::Virtual34; s2->outputBus = -1; }
+            else if (result == 4) { s2->outputDest = (int) StripDest::CueMix;    s2->outputBus = -1; }
+            else if (result >= 100) { s2->outputDest = (int) StripDest::Bus; s2->outputBus = result - 100; }
             else return;
             updateFootText();
         });
+}
+
+void StripComponent::applyDisabledState()
+{
+    auto* st = strip(); if (st == nullptr) return;
+    const bool off = st->disabled.load() && kind != StripKind::Bus;
+    xBtn.setToggleState (off, juce::dontSendNotification);
+    // Every control except the X itself goes inactive; the engine already
+    // guarantees silence — this is the honest visual half (strip darkens in
+    // paint(), name dims, meters read the silence the engine now produces).
+    for (auto* c : getChildren())
+    {
+        if (c == &xBtn) continue;
+        c->setEnabled (! off);
+    }
+    nameLabel.setColour (juce::Label::textColourId,
+                         off ? dimText()
+                             : ((kind == StripKind::Input && stripId == ConsoleEngine::idxVocal)
+                                || kind == StripKind::Virtual || kind == StripKind::Cue
+                                    ? juce::Colour (0xff2e2004) : creamText()));
+
+    // Whole-strip OFF read (fix round 2026-12-09, Nia Item 3 + Polish
+    // Rule): setEnabled alone does NOT dim custom-drawn or toggle-lit
+    // controls, so every element is explicitly restyled to the off
+    // palette — selector, buttons (a toggled-on MONO must not stay lit
+    // gold), headings, tags, readout — and restored exactly when the
+    // strip comes back on. Only the X stays lit gold.
+    const juce::Colour offBg (0xff131316), offTxt (0xff5c5c62);
+    auto restyleBtn = [&] (juce::TextButton& b, juce::Colour bg, juce::Colour bgOn,
+                           juce::Colour tOff, juce::Colour tOn)
+    {
+        if (off) { stylePlateButton (b, offBg, offTxt, offTxt); }
+        else     { stylePlateButton (b, bg, tOff, tOn); b.setColour (juce::TextButton::buttonOnColourId, bgOn); }
+        b.repaint();
+    };
+    restyleBtn (phaseBtn,  juce::Colour (0xff1d1d21), gold(), dimText(), juce::Colour (0xff2a1e05));
+    restyleBtn (hpfBtn,    juce::Colour (0xff1d1d21), gold(), dimText(), juce::Colour (0xff2a1e05));
+    restyleBtn (monoBtn,   juce::Colour (0xff1d1d21), gold(), dimText(), juce::Colour (0xff2a1e05));
+    restyleBtn (stereoBtn, juce::Colour (0xff1d1d21), gold(), dimText(), juce::Colour (0xff2a1e05));
+    restyleBtn (muteBtn,   juce::Colour (0xff1d1d21), juce::Colour (0xff8e1f1f), dimText(), creamText());
+    restyleBtn (soloBtn,   juce::Colour (0xff1d1d21), amber(), dimText(), juce::Colour (0xff2a1e05));
+    restyleBtn (clipBtn,   juce::Colour (0xff1d1d21), ledRed(), juce::Colour (0xff5a2a2a), juce::Colours::white);
+    restyleBtn (footBtn,   juce::Colour (0xff141416), juce::Colour (0xff141416), goldText(), goldText());
+    restyleBtn (sendADestBtn, juce::Colour (0xff101014), juce::Colour (0xff101014), goldText(), goldText());
+    restyleBtn (sendBDestBtn, juce::Colour (0xff101014), juce::Colour (0xff101014), goldText(), goldText());
+
+    // input selector: text + chevron + outline all go off-state
+    inputSelector.setColour (juce::ComboBox::backgroundColourId, off ? juce::Colour (0xff101012) : juce::Colour (0xff17171a));
+    inputSelector.setColour (juce::ComboBox::textColourId,       off ? offTxt : creamText());
+    inputSelector.setColour (juce::ComboBox::outlineColourId,    off ? juce::Colour (0xff2c2c30) : gold().withAlpha (0.45f));
+    inputSelector.setColour (juce::ComboBox::arrowColourId,      off ? offTxt : goldText());
+    inputSelector.repaint();
+
+    // trim knob's value box follows the strip too
+    trimKnob.setColour (juce::Slider::textBoxTextColourId, off ? offTxt : creamText());
+    trimKnob.repaint();
+
+    insertsHeading.setColour (juce::Label::textColourId, off ? juce::Colour (0xff6b5c26) : goldText());
+    panValueLabel.setColour (juce::Label::textColourId, off ? offTxt : goldText());
+    frontEndCaption.setColour (juce::Label::textColourId, off ? juce::Colour (0xff434348) : dimText());
+    printOnlyTag.setColour (juce::Label::textColourId, off ? juce::Colour (0xff6e5518) : amber());
+    printOnlyTag.setColour (juce::Label::backgroundColourId, off ? juce::Colour (0xff1a1406) : juce::Colour (0xff2a1e08));
+
+    for (auto& btn : slotButtons) btn->setStripDisabled (off);
+    if (interfaceCluster != nullptr) interfaceCluster->setStripDisabled (off);
+    readout.setOffState (off);
+
+    if (off) { displayPeakL = 0.0f; displayPeakR = 0.0f; }
+    repaint();
 }
 
 juce::String StripComponent::sendDestText (bool isA) const
@@ -635,24 +825,41 @@ void StripComponent::refreshSendDestLabels()
     sendBDestBtn.setButtonText (sendDestText (false));
 }
 
-void StripComponent::showSendDestMenu (bool isA)
+juce::PopupMenu StripComponent::buildSendDestMenu (bool isA)
 {
-    auto* st = strip(); if (st == nullptr) return;
+    // Menu construction split out verbatim (2026-12-09 audit) so the bench
+    // can enumerate exactly what a user's click would offer. No behaviour
+    // change: showSendDestMenu below shows this same menu.
+    juce::PopupMenu menu;
+    auto* st = strip(); if (st == nullptr) return menu;
     const int curDest = isA ? st->sendADest.load() : st->sendBDest.load();
     const int curBus  = isA ? st->sendABus.load()  : st->sendBBus.load();
     // The CUE strip cannot send to the cue mix (its input IS the cue sum —
     // that would feed back), and a bus strip cannot send to a bus.
+    // Dec 9 pass (Finding 5d): illegal destinations stay VISIBLE but
+    // disabled, with the one-line reason — a correct one-item menu must
+    // never be indistinguishable from a broken one.
     const bool canCue = kind != StripKind::Cue;
-    const bool canBus = kind != StripKind::Bus && kind != StripKind::Cue;
-    const bool cueCanBus = kind == StripKind::Cue;
-    juce::PopupMenu menu;
+    const bool canBus = kind != StripKind::Bus;
     if (canCue) menu.addItem (1, "CUE MIX", true, curDest == (int) SendDest::Cue);
+    else menu.addItem (1, juce::String::fromUTF8 ("CUE MIX \u2014 CAN'T SEND THE CUE MIX TO ITSELF"), false, false);
     menu.addItem (2, "VIRTUAL 1/2 (TO YOUR DAW)", true, curDest == (int) SendDest::Virtual);
-    if (canBus || cueCanBus)
+    if (! canBus)
+        menu.addItem (90, juce::String::fromUTF8 ("BUS \u2014 A BUS CAN'T SEND TO A BUS"), false, false);
+    else if (svc.engine.getNumBuses() == 0)
+        menu.addItem (90, juce::String::fromUTF8 ("BUS \u2014 ADD A BUS FIRST"), false, false);
+    else
         for (int b = 0; b < svc.engine.getNumBuses(); ++b)
             if (auto* busStrip = svc.engine.bus (b))
                 menu.addItem (100 + b, busStrip->name.toUpperCase(), true,
                               curDest == (int) SendDest::Bus && curBus == b);
+    return menu;
+}
+
+void StripComponent::showSendDestMenu (bool isA)
+{
+    auto* st = strip(); if (st == nullptr) return;
+    auto menu = buildSendDestMenu (isA);
     auto& target = isA ? sendADestBtn : sendBDestBtn;
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target),
         [this, isA] (int result)
@@ -673,6 +880,9 @@ void StripComponent::refreshFromEngine()
 {
     auto* st = strip(); if (st == nullptr) return;
     nameLabel.setText (st->name, juce::dontSendNotification);
+    if (kind == StripKind::Playback)
+        inputSelector.setSelectedId (juce::jlimit (0, 3, st->inputChannelA.load() / 2) + 1,
+                                     juce::dontSendNotification);
     trimKnob.setValue (st->trimDb.load(), juce::dontSendNotification);
     panKnob.setValue (st->pan.load(), juce::dontSendNotification);
     sendAKnob.setValue (st->sendA.load(), juce::dontSendNotification);
@@ -684,6 +894,7 @@ void StripComponent::refreshFromEngine()
     syncToggleStates();
     updateFootText();
     readout.refresh();
+    applyDisabledState();
     repaint();
 }
 
@@ -700,6 +911,7 @@ void StripComponent::timerCallback()
     if ((++slowTick % 5) == 0)   // 6x a second: slot states + print-only flag
     {
         refreshSendDestLabels();
+        updateFootText();
         for (int i = 0; i < ChannelStrip::numInsertSlots; ++i)
             slotButtons[(size_t) i]->refresh (st->inserts[(size_t) i]);
         if (stripId >= 0 && stripId < ConsoleEngine::numStrips)
@@ -713,24 +925,41 @@ void StripComponent::timerCallback()
 void StripComponent::paint (juce::Graphics& g)
 {
     auto bounds = getLocalBounds().toFloat();
-    drawBrushedPanel (g, bounds, isGoldBody() ? goldStrip() : panelDark(), 7.0f);
+    auto* stForPaint = strip();
+    const bool off = stForPaint != nullptr && stForPaint->disabled.load() && kind != StripKind::Bus;
+    // X-off strip: the whole panel goes dark and desaturated — the board's
+    // OFF AIR language. The X button itself stays lit gold (painted as a
+    // child, toggled on in applyDisabledState).
+    drawBrushedPanel (g, bounds, off ? panelDark().darker (0.5f)
+                                     : (isGoldBody() ? goldStrip() : panelDark()), 7.0f);
     drawCornerScrews (g, bounds);
+    if (off)
+    {
+        g.setColour (juce::Colours::black.withAlpha (0.35f));
+        g.fillRoundedRectangle (bounds, 7.0f);
+    }
 
-    // name plate
+    // name plate — dimmed like the rest of the strip when X-off (the name
+    // itself stays readable-but-dimmed via the label colour in
+    // applyDisabledState; the X on the plate stays lit gold as a child).
     auto plate = plateArea.toFloat();
     const bool silverPlate = (kind == StripKind::Input && stripId == ConsoleEngine::idxVocal);
     const bool goldPlate = isGoldBody() || kind == StripKind::Cue;
-    drawMetalPlate (g, plate, silverPlate ? plateSilver() : (goldPlate ? gold() : panelLight()));
+    juce::Colour plateCol = silverPlate ? plateSilver() : (goldPlate ? gold() : panelLight());
+    if (off) plateCol = plateCol.interpolatedWith (juce::Colour (0xff26262a), 0.74f);
+    drawMetalPlate (g, plate, plateCol);
     drawScrew (g, plate.getX() + 8.0f, plate.getCentreY(), 3.4f);
     drawScrew (g, plate.getRight() - 8.0f, plate.getCentreY(), 3.4f);
-    g.setColour (silverPlate || goldPlate ? juce::Colour (0xff4a3205) : goldText());
+    g.setColour (off ? juce::Colour (0xff8f8a7c)
+                     : (silverPlate || goldPlate ? juce::Colour (0xff4a3205) : goldText()));
     g.setFont (boldFont (9.5f));
     g.drawFittedText (chLabel, plateArea.withHeight (16).translated (0, 3), juce::Justification::centred, 1);
 
     // fader dB scale (+6 / 0 / -5 / -10 / -20 / -40), aligned to the fader's own mapping
     auto faderBounds = fader.getBounds();
     g.setFont (plainFont (9.0f));
-    g.setColour (isGoldBody() ? creamText().withAlpha (0.85f) : dimText());
+    g.setColour (off ? dimText().withAlpha (0.4f)
+                     : (isGoldBody() ? creamText().withAlpha (0.85f) : dimText()));
     for (double v : { 6.0, 0.0, -5.0, -10.0, -20.0, -40.0 })
     {
         const double prop = fader.valueToProportionOfLength (v);
@@ -758,8 +987,8 @@ void StripComponent::resized()
     // ---- top block (anchored to the top)
     plateArea = area.removeFromTop (52);
     nameLabel.setBounds (plateArea.withTrimmedTop (15).reduced (14, 1));
-    if (kind == StripKind::Bus)
-        removeBusBtn.setBounds (plateArea.getRight() - 22, plateArea.getY() + 3, 18, 16);
+    // Channel X: same corner of the name plate on every strip, fixed or bus.
+    xBtn.setBounds (plateArea.getRight() - 24, plateArea.getY() + 2, 20, 18);
     if (kind == StripKind::Virtual)
     {
         virtualTag.setBounds (area.removeFromTop (14));
@@ -845,8 +1074,16 @@ void StripComponent::resized()
     }
     bottom.removeFromBottom (2);
     auto panRow = bottom.removeFromBottom (76);
-    panKnob.setBounds (panRow.removeFromTop (58).withSizeKeepingCentre (58, 58));
-    panValueLabel.setBounds (panRow);
+    // Finding 7a placement fix: the pan knob now sits over the FADER
+    // column's centre (fader centre = strip centre - 12 px, meters to its
+    // right), so selector -> pan -> fader -> meters read as one straight
+    // column instead of the knob floating on the strip's geometric centre.
+    {
+        const int faderCentreX = faderRow.getCentreX() - 12;
+        auto knobArea = panRow.removeFromTop (58);
+        panKnob.setBounds (juce::Rectangle<int> (faderCentreX - 29, knobArea.getY(), 58, 58));
+        panValueLabel.setBounds (juce::Rectangle<int> (faderCentreX - 60, panRow.getY(), 120, panRow.getHeight()));
+    }
     bottom.removeFromBottom (2);
     printOnlyTag.setBounds (bottom.removeFromBottom (17).withSizeKeepingCentre (92, 17));
 }
@@ -1015,12 +1252,21 @@ void MasterComponent::refreshSendDestLabels()
     sendBDestBtn.setButtonText (masterSendDestText (false));
 }
 
-void MasterComponent::showMasterSendDestMenu (bool isA)
+juce::PopupMenu MasterComponent::buildMasterSendDestMenu (bool isA)
 {
+    // Menu construction split out verbatim (2026-12-09 audit) so the bench
+    // can enumerate exactly what a user's click would offer.
     const int cur = isA ? svc.engine.masterSendADest.load() : svc.engine.masterSendBDest.load();
     juce::PopupMenu menu;
     menu.addItem (1, "CUE MIX", true, cur == (int) SendDest::Cue);
     menu.addItem (2, "VIRTUAL 1/2 (TO YOUR DAW)", true, cur == (int) SendDest::Virtual);
+    menu.addItem (90, juce::String::fromUTF8 ("BUS \u2014 THE MASTER FEEDS EVERY BUS, THIS WOULD LOOP"), false, false);
+    return menu;
+}
+
+void MasterComponent::showMasterSendDestMenu (bool isA)
+{
+    auto menu = buildMasterSendDestMenu (isA);
     auto& target = isA ? sendADestBtn : sendBDestBtn;
     menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target),
         [this, isA] (int result)

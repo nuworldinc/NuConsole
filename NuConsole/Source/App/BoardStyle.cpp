@@ -258,41 +258,42 @@ void BoardLookAndFeel::drawLinearSlider (juce::Graphics& g, int x, int y, int wi
         LookAndFeel_V4::drawLinearSlider (g, x, y, width, height, sliderPos, 0, 0, style, slider);
         return;
     }
+    // A disabled fader (X-off strip) is drawn IN its off state — same track
+    // and cap shapes, off-state colours — never covered by a grey slab
+    // (fix round 2026-12-09, Nia Item 3 / Polish Rule).
+    const bool enabled = slider.isEnabled();
     // recessed track
     const float trackW = 7.0f;
     const float cx = (float) x + (float) width * 0.5f;
     juce::Rectangle<float> track (cx - trackW * 0.5f, (float) y + 6.0f, trackW, (float) height - 12.0f);
     g.setColour (juce::Colour (0xff0a0a0c));
     g.fillRoundedRectangle (track, 3.0f);
-    g.setColour (juce::Colours::white.withAlpha (0.10f));
+    g.setColour (juce::Colours::white.withAlpha (enabled ? 0.10f : 0.05f));
     g.drawLine (track.getX(), track.getY(), track.getX(), track.getBottom(), 1.0f);
     // centre line glow below the cap
-    g.setColour (ncstyle::gold().withAlpha (0.25f));
+    g.setColour (enabled ? ncstyle::gold().withAlpha (0.25f)
+                         : juce::Colour (0xff55555a).withAlpha (0.35f));
     g.fillRect (cx - 0.75f, sliderPos, 1.5f, track.getBottom() - sliderPos);
 
-    // brass cap: chunky, machined, with a white position line
+    // brass cap: chunky, machined, with a white position line. Off state:
+    // the same machined cap in the locked-control greys of the rotary knobs.
     const float capW = juce::jmin ((float) width - 2.0f, 46.0f);
     const float capH = 21.0f;
     juce::Rectangle<float> cap (cx - capW * 0.5f, sliderPos - capH * 0.5f, capW, capH);
     g.setColour (juce::Colours::black.withAlpha (0.6f));
     g.fillRoundedRectangle (cap.translated (0.0f, 2.0f), 3.0f);
-    juce::ColourGradient capGrad (ncstyle::goldLight(), cap.getX(), cap.getY(),
-                                  ncstyle::gold().darker (0.4f), cap.getX(), cap.getBottom(), false);
+    juce::ColourGradient capGrad (enabled ? ncstyle::goldLight() : juce::Colour (0xff7d7d83), cap.getX(), cap.getY(),
+                                  enabled ? ncstyle::gold().darker (0.4f) : juce::Colour (0xff35353a),
+                                  cap.getX(), cap.getBottom(), false);
     g.setGradientFill (capGrad);
     g.fillRoundedRectangle (cap, 3.0f);
     g.setColour (juce::Colours::black.withAlpha (0.35f));
     for (float gy = cap.getY() + 4.0f; gy < cap.getBottom() - 3.0f; gy += 3.5f)
         g.drawLine (cap.getX() + 3.0f, gy, cap.getRight() - 3.0f, gy, 0.8f);
-    g.setColour (juce::Colours::white);
+    g.setColour (enabled ? juce::Colours::white : juce::Colour (0xffa9a9ae));
     g.fillRect (cap.getX() + 1.5f, cap.getCentreY() - 1.0f, capW - 3.0f, 2.0f);
     g.setColour (juce::Colours::black.withAlpha (0.55f));
     g.drawRoundedRectangle (cap.reduced (0.5f), 3.0f, 1.0f);
-
-    if (! slider.isEnabled())
-    {
-        g.setColour (juce::Colour (0xff55555a).withAlpha (0.5f));
-        g.fillRoundedRectangle (juce::Rectangle<float> ((float) x, (float) y, (float) width, (float) height), 3.0f);
-    }
 }
 
 void BoardLookAndFeel::drawButtonBackground (juce::Graphics& g, juce::Button& button,
@@ -338,17 +339,24 @@ juce::Font BoardLookAndFeel::getTextButtonFont (juce::TextButton&, int buttonHei
 void BoardLookAndFeel::drawComboBox (juce::Graphics& g, int width, int height, bool isButtonDown,
                                      int buttonX, int buttonY, int buttonW, int buttonH, juce::ComboBox& box)
 {
+    // A disabled chooser (X-off strip) draws in off-state colours too, so
+    // no selector can stay at live brightness on a dead strip.
+    const bool boxEnabled = box.isEnabled();
+    auto dimmed = [boxEnabled] (juce::Colour c)
+    {
+        return boxEnabled ? c : c.interpolatedWith (juce::Colour (0xff232327), 0.72f);
+    };
     juce::Rectangle<int> boxBounds (0, 0, width, height);
-    g.setColour (box.findColour (juce::ComboBox::backgroundColourId));
+    g.setColour (dimmed (box.findColour (juce::ComboBox::backgroundColourId)));
     g.fillRoundedRectangle (boxBounds.toFloat(), 4.0f);
-    g.setColour (box.findColour (juce::ComboBox::outlineColourId));
+    g.setColour (dimmed (box.findColour (juce::ComboBox::outlineColourId)));
     g.drawRoundedRectangle (boxBounds.toFloat().reduced (0.5f), 4.0f, 1.0f);
     juce::Rectangle<int> arrowZone (buttonX, buttonY, buttonW, buttonH);
     juce::Path path;
     path.startNewSubPath ((float) arrowZone.getX() + 3.0f, (float) arrowZone.getCentreY() - 2.0f);
     path.lineTo ((float) arrowZone.getCentreX(), (float) arrowZone.getCentreY() + 3.0f);
     path.lineTo ((float) arrowZone.getRight() - 3.0f, (float) arrowZone.getCentreY() - 2.0f);
-    g.setColour (box.findColour (juce::ComboBox::arrowColourId).withAlpha (isButtonDown ? 0.6f : 1.0f));
+    g.setColour (dimmed (box.findColour (juce::ComboBox::arrowColourId)).withAlpha (isButtonDown ? 0.6f : 1.0f));
     g.strokePath (path, juce::PathStrokeType (2.0f));
 }
 

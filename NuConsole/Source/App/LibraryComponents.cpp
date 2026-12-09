@@ -1,4 +1,5 @@
 #include "LibraryComponents.h"
+#include "AudioDeviceLogic.h"
 
 using namespace ncstyle;
 
@@ -120,6 +121,29 @@ LibraryComponent::LibraryComponent (ConsoleServices& services,
         addAndMakeVisible (*b);
         typeButtons.push_back (std::move (b));
     }
+
+    styleRowButton (rescanBtn, true);
+    rescanBtn.onClick = [this]
+    {
+        if (svc.rescanPlugins) { svc.rescanPlugins(); setStatus ("Scanning your plug-in folders again..."); }
+        else setStatus ("Scanning is not available in this view.");
+    };
+    addAndMakeVisible (rescanBtn);
+
+    vettedNoteLabel.setText ("At launch the console loads plug-ins on its checked list.",
+                             juce::dontSendNotification);
+    vettedNoteLabel.setFont (plainFont (11.5f));
+    vettedNoteLabel.setColour (juce::Label::textColourId, dimText());
+    vettedNoteLabel.setJustificationType (juce::Justification::centredLeft);
+    addAndMakeVisible (vettedNoteLabel);
+
+    emptyNoteLabel.setText (juce::String::fromUTF8 ("No plug-ins found yet \u2014 the console scans your VST3 folders when it starts. Press RESCAN PLUG-INS to look again."),
+                            juce::dontSendNotification);
+    emptyNoteLabel.setFont (plainFont (13.5f));
+    emptyNoteLabel.setColour (juce::Label::textColourId, creamText());
+    emptyNoteLabel.setJustificationType (juce::Justification::centredTop);
+    emptyNoteLabel.setVisible (false);
+    addAndMakeVisible (emptyNoteLabel);
 
     pluginsHeading.setFont (boldFont (15.0f));
     pluginsHeading.setColour (juce::Label::textColourId, goldText());
@@ -316,6 +340,9 @@ void LibraryComponent::rebuildPluginRows()
     pluginListHolder.setSize (rowW, juce::jmax (y, pluginViewport.getHeight()));
     pluginsHeading.setText (juce::String::fromUTF8 ("PLUGINS \u00B7 ") + juce::String ((int) pluginRows.size()) + " RESULTS",
                             juce::dontSendNotification);
+    // Never a silently empty list (Finding 5): zero results say so, in words.
+    emptyNoteLabel.setVisible (pluginRows.empty());
+    if (pluginRows.empty()) emptyNoteLabel.toFront (false);
 }
 
 void LibraryComponent::PluginRow::paint (juce::Graphics& g)
@@ -582,11 +609,16 @@ void LibraryComponent::resized()
         b->setBounds (c1.removeFromTop (34));
         c1.removeFromTop (5);
     }
+    c1.removeFromTop (10);
+    rescanBtn.setBounds (c1.removeFromTop (36));
+    c1.removeFromTop (8);
+    vettedNoteLabel.setBounds (c1.removeFromTop (30));
 
     auto c2 = col2.reduced (12, 10);
     pluginsHeading.setBounds (c2.removeFromTop (22));
     c2.removeFromTop (4);
     pluginViewport.setBounds (c2);
+    emptyNoteLabel.setBounds (c2.reduced (18, 12).removeFromTop (90));
     rebuildPluginRows();
 
     auto c3 = col3.reduced (12, 10);
@@ -605,9 +637,34 @@ void LibraryComponent::resized()
 //==============================================================================
 SoundCheckComponent::SoundCheckComponent (ConsoleServices& services,
                                           std::function<juce::String()> getDeviceDesc,
-                                          std::function<void (const juce::String&)> onFinished)
-    : svc (services), deviceDescription (std::move (getDeviceDesc)), finished (std::move (onFinished))
+                                          std::function<void (const juce::String&)> onFinished,
+                                          std::function<juce::StringArray()> listInputDevices,
+                                          std::function<juce::String()> currentInputDevice,
+                                          std::function<void (const juce::String&)> chooseInputDevice)
+    : svc (services), deviceDescription (std::move (getDeviceDesc)), finished (std::move (onFinished)),
+      listInputDevicesFn (std::move (listInputDevices)),
+      currentInputDeviceFn (std::move (currentInputDevice)),
+      chooseInputDeviceFn (std::move (chooseInputDevice))
 {
+    // Step 1's chooser: a REAL ComboBox over the machine's input devices,
+    // wired to the same device state as the Audio Settings page. It is
+    // VISIBLE IN EVERY STATE (fix round 2026-12-09, Nia Item 5): with no
+    // device list available (offline bench renders) it still renders as a
+    // chooser — same styling as the Audio Settings page's device boxes,
+    // chevron included — carrying the current device description as its
+    // selected item, never as a plain read-only bar.
+    deviceBox.setTextWhenNothingSelected ("Choose your interface");
+    deviceBox.setColour (juce::ComboBox::backgroundColourId, juce::Colour (0xff101012));
+    deviceBox.setColour (juce::ComboBox::textColourId, creamText());
+    deviceBox.setColour (juce::ComboBox::outlineColourId, gold().withAlpha (0.45f));
+    deviceBox.setColour (juce::ComboBox::arrowColourId, goldText());
+    deviceBox.onChange = [this]
+    {
+        if (chooseInputDeviceFn && deviceBox.getSelectedId() > 0)
+            chooseInputDeviceFn (deviceBox.getText());
+    };
+    addAndMakeVisible (deviceBox);
+    refreshDeviceBox();
     styleRowButton (saveBtn, true);
     saveBtn.onClick = [this]
     {
@@ -625,6 +682,49 @@ SoundCheckComponent::SoundCheckComponent (ConsoleServices& services,
 
 SoundCheckComponent::~SoundCheckComponent() { stopTimer(); }
 
+void SoundCheckComponent::refreshDeviceBox()
+{
+    // Step 1's chooser, kept in sync with the real device list + selection
+    // — and PRESENT in every state. When the machine reports no devices
+    // (the offline bench render), the box falls back to a single selected
+    // item: the current device description, or the honest no-device line.
+    // The chooser chrome (border, highlight, chevron) is drawn by the
+    // ComboBox itself, so the fallback reads as a chooser at a glance and
+    // clicking it opens the same device menu the control always opens;
+    // the moment a real device list exists it takes over the same box.
+    juce::StringArray names;
+    if (listInputDevicesFn) names = listInputDevicesFn();
+    if (names.isEmpty())
+    {
+        juce::String fallback = deviceDescription != nullptr ? deviceDescription() : juce::String();
+        if (fallback.isEmpty()) fallback = "No audio device found yet";
+        juce::StringArray fallbackItems; fallbackItems.add (fallback);
+        if (deviceBoxItems != fallbackItems)
+        {
+            deviceBoxItems = fallbackItems;
+            deviceBox.clear (juce::dontSendNotification);
+            deviceBox.addItem (fallback, 1);
+        }
+        if (deviceBox.getSelectedId() != 1)
+            deviceBox.setSelectedId (1, juce::dontSendNotification);
+        deviceBox.setVisible (true);
+        return;
+    }
+    if (names != deviceBoxItems)
+    {
+        deviceBoxItems = names;
+        deviceBox.clear (juce::dontSendNotification);
+        for (int i = 0; i < names.size(); ++i) deviceBox.addItem (names[i], i + 1);
+    }
+    deviceBox.setVisible (true);
+    if (currentInputDeviceFn)
+    {
+        const int idx = names.indexOf (currentInputDeviceFn());
+        if (idx >= 0 && deviceBox.getSelectedId() != idx + 1)
+            deviceBox.setSelectedId (idx + 1, juce::dontSendNotification);
+    }
+}
+
 void SoundCheckComponent::timerCallback()
 {
     // A sound check measures the mic at the input, before the insert chain.
@@ -633,6 +733,7 @@ void SoundCheckComponent::timerCallback()
     peakSeen = juce::jmax (peakSeen, peak);
     deviceText = deviceDescription != nullptr ? deviceDescription() : juce::String();
     deviceOk = deviceText.isNotEmpty();
+    refreshDeviceBox();
     micOk = peakSeen > 0.002f;                    // any real signal on input 1
     levelOk = peakSeen > 0.25f && peakSeen < 1.0f; // a healthy loud note, not clipping
     const double ms = svc.engine.getRoundTripLatencyMs();
@@ -704,7 +805,9 @@ void SoundCheckComponent::paint (juce::Graphics& g)
     };
 
     drawStep (g, left, y, width, 1, "CHOOSE YOUR INTERFACE", deviceOk);
-    valueBox (y + 30, deviceOk ? deviceText : "No audio device found yet");
+    // Step 1's bar is ALWAYS the real device chooser (deviceBox, positioned
+    // by resized() over exactly this slot) — in the fallback state too, so
+    // nothing read-only is drawn here.
     y += 82;
     drawStep (g, left, y, width, 2, "PLUG IN YOUR MIC", micOk);
     valueBox (y + 30, juce::String::fromUTF8 ("CH 1 \u00B7 MIC \u00B7 IN 1"));
@@ -741,10 +844,176 @@ void SoundCheckComponent::resized()
 {
     auto panel = getLocalBounds().withSizeKeepingCentre (juce::jmin (640, getWidth() - 40),
                                                          juce::jmin (600, getHeight() - 40));
+    // Step 1's chooser box, at exactly the box paint() draws for step 1:
+    // panel top + 92 (first step row) + 30 (its value box), inset like it.
+    deviceBox.setBounds (juce::Rectangle<int> (panel.getX() + 56 + 36, panel.getY() + 92 + 30,
+                                               panel.getWidth() - 112 - 36, 30));
     auto buttons = panel.removeFromBottom (64).reduced (56, 10);
     saveBtn.setBounds (buttons.removeFromLeft (buttons.getWidth() - 130));
     buttons.removeFromLeft (8);
     skipBtn.setBounds (buttons);
+}
+
+//==============================================================================
+// AudioSettingsComponent (Dec 9 pass, Finding 2)
+//==============================================================================
+AudioSettingsComponent::AudioSettingsComponent (
+    std::function<juce::StringArray (bool)> listDevices,
+    std::function<juce::String (bool)> currentDevice,
+    std::function<int()> currentBuffer,
+    std::function<double()> currentSampleRate,
+    std::function<bool (const juce::String&, const juce::String&, int)> applySetup,
+    std::function<void()> onClose)
+    : listDevicesFn (std::move (listDevices)), currentDeviceFn (std::move (currentDevice)),
+      currentBufferFn (std::move (currentBuffer)), currentSampleRateFn (std::move (currentSampleRate)),
+      applyFn (std::move (applySetup)), closedFn (std::move (onClose))
+{
+    titleLabel.setFont (boldFont (30.0f));
+    titleLabel.setColour (juce::Label::textColourId, goldText());
+    titleLabel.setJustificationType (juce::Justification::centred);
+    addAndMakeVisible (titleLabel);
+    for (auto* cap : { &inputCaption, &outputCaption, &bufferCaption, &rateCaption })
+    {
+        cap->setFont (boldFont (13.0f));
+        cap->setColour (juce::Label::textColourId, goldText());
+        addAndMakeVisible (*cap);
+    }
+    for (auto* box : { &inputBox, &outputBox, &bufferBox })
+    {
+        box->setColour (juce::ComboBox::backgroundColourId, juce::Colour (0xff101012));
+        box->setColour (juce::ComboBox::textColourId, creamText());
+        addAndMakeVisible (*box);
+    }
+    inputBox.setTextWhenNothingSelected ("No input device found");
+    outputBox.setTextWhenNothingSelected ("No output device found");
+    int count = 0; const int* sizes = AudioDeviceLogic::bufferSizeChoices (count);
+    for (int i = 0; i < count; ++i) bufferBox.addItem (juce::String (sizes[i]), sizes[i]);
+    bufferBox.setTextWhenNothingSelected ("—");
+    auto onAnyChange = [this] { applyCurrentChoices(); };
+    inputBox.onChange = onAnyChange;
+    outputBox.onChange = onAnyChange;
+    bufferBox.onChange = onAnyChange;
+
+    rateLabel.setFont (boldFont (15.0f));
+    rateLabel.setColour (juce::Label::textColourId, creamText());
+    addAndMakeVisible (rateLabel);
+
+    autoNoteLabel.setText (juce::String::fromUTF8 ("When an external interface is connected, the console switches to it automatically \u2014 it will never sit on the laptop's built-in sound while an interface is plugged in. Your choices here override that until the device list changes."),
+                           juce::dontSendNotification);
+    autoNoteLabel.setFont (plainFont (12.5f));
+    autoNoteLabel.setColour (juce::Label::textColourId, creamText().withAlpha (0.9f));
+    autoNoteLabel.setJustificationType (juce::Justification::topLeft);
+    addAndMakeVisible (autoNoteLabel);
+
+    restartNoteLabel.setText (juce::String::fromUTF8 ("Changes apply live, with no restart. If a driver refuses a live switch, restart the console after choosing and your choice will be kept."),
+                              juce::dontSendNotification);
+    restartNoteLabel.setFont (plainFont (12.5f));
+    restartNoteLabel.setColour (juce::Label::textColourId, dimText());
+    restartNoteLabel.setJustificationType (juce::Justification::topLeft);
+    addAndMakeVisible (restartNoteLabel);
+
+    statusLabel.setFont (plainFont (12.5f));
+    statusLabel.setColour (juce::Label::textColourId, goldText());
+    addAndMakeVisible (statusLabel);
+
+    styleRowButton (closeBtn, true);
+    closeBtn.onClick = [this] { if (closedFn) closedFn(); };
+    addAndMakeVisible (closeBtn);
+
+    refreshLists (true);
+    startTimerHz (2);
+}
+
+AudioSettingsComponent::~AudioSettingsComponent() { stopTimer(); }
+
+void AudioSettingsComponent::refreshLists (bool force)
+{
+    if (! listDevicesFn) return;
+    auto ins = listDevicesFn (true);
+    auto outs = listDevicesFn (false);
+    auto syncBox = [] (juce::ComboBox& box, const juce::StringArray& items,
+                       juce::StringArray& stored, const juce::String& current)
+    {
+        if (items == stored && ! current.isEmpty() && box.getText() == current) return;
+        stored = items;
+        box.clear (juce::dontSendNotification);
+        for (int i = 0; i < items.size(); ++i) box.addItem (items[i], i + 1);
+        const int idx = items.indexOf (current);
+        if (idx >= 0) box.setSelectedId (idx + 1, juce::dontSendNotification);
+    };
+    if (currentDeviceFn)
+    {
+        syncBox (inputBox, ins, inputItems, currentDeviceFn (true));
+        syncBox (outputBox, outs, outputItems, currentDeviceFn (false));
+    }
+    if (currentBufferFn)
+    {
+        const int buf = currentBufferFn();
+        if (buf > 0 && bufferBox.getSelectedId() != buf)
+            bufferBox.setSelectedId (buf, juce::dontSendNotification);
+    }
+    if (currentSampleRateFn)
+    {
+        const double sr = currentSampleRateFn();
+        rateLabel.setText (sr > 0.0 ? juce::String (sr / 1000.0, 1).trimCharactersAtEnd ("0").trimCharactersAtEnd (".") + " kHz"
+                                    : juce::String::fromUTF8 ("\u2014 no device yet"),
+                           juce::dontSendNotification);
+    }
+    juce::ignoreUnused (force);
+}
+
+void AudioSettingsComponent::applyCurrentChoices()
+{
+    if (! applyFn) { statusLabel.setText ("Device switching is not available in this view.", juce::dontSendNotification); return; }
+    const auto inName = inputBox.getText();
+    const auto outName = outputBox.getText();
+    const int buf = bufferBox.getSelectedId();
+    if (inName.isEmpty() && outName.isEmpty()) return;
+    const bool ok = applyFn (inName, outName, buf);
+    statusLabel.setText (ok ? juce::String::fromUTF8 ("Applied live \u2014 ") + inName
+                                + juce::String::fromUTF8 (" \u2192 ") + outName
+                                + (buf > 0 ? juce::String::fromUTF8 (" \u00B7 ") + juce::String (buf) + " samples" : juce::String())
+                            : juce::String::fromUTF8 ("That switch could not be applied \u2014 the driver refused it. Your choice is saved; restart the console to use it."),
+                         juce::dontSendNotification);
+    refreshLists (true);
+}
+
+void AudioSettingsComponent::paint (juce::Graphics& g)
+{
+    g.fillAll (juce::Colours::black.withAlpha (0.55f));
+    auto panel = getLocalBounds().withSizeKeepingCentre (juce::jmin (720, getWidth() - 40),
+                                                         juce::jmin (700, getHeight() - 40)).toFloat();
+    drawBrushedPanel (g, panel, panelMid().darker (0.1f), 8.0f);
+    g.setColour (gold().withAlpha (0.7f));
+    g.drawRoundedRectangle (panel.reduced (0.5f), 8.0f, 1.5f);
+    drawCornerScrews (g, panel, 14.0f);
+}
+
+void AudioSettingsComponent::resized()
+{
+    auto panel = getLocalBounds().withSizeKeepingCentre (juce::jmin (720, getWidth() - 40),
+                                                         juce::jmin (700, getHeight() - 40));
+    auto area = panel.reduced (56, 26);
+    titleLabel.setBounds (area.removeFromTop (38));
+    area.removeFromTop (18);
+    auto row = [&] (juce::Label& cap, juce::Component& field)
+    {
+        cap.setBounds (area.removeFromTop (18));
+        area.removeFromTop (4);
+        field.setBounds (area.removeFromTop (32));
+        area.removeFromTop (16);
+    };
+    row (inputCaption, inputBox);
+    row (outputCaption, outputBox);
+    row (bufferCaption, bufferBox);
+    rateCaption.setBounds (area.removeFromTop (18));
+    area.removeFromTop (4);
+    rateLabel.setBounds (area.removeFromTop (24));
+    area.removeFromTop (14);
+    autoNoteLabel.setBounds (area.removeFromTop (52));
+    restartNoteLabel.setBounds (area.removeFromTop (34));
+    statusLabel.setBounds (area.removeFromTop (20));
+    closeBtn.setBounds (panel.removeFromBottom (64).reduced (56, 10).removeFromRight (150));
 }
 
 //==============================================================================

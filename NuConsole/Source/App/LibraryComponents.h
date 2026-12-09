@@ -62,6 +62,10 @@ private:
     juce::Component pluginListHolder;
     std::vector<std::unique_ptr<PluginRow>> pluginRows;
 
+    juce::TextButton rescanBtn { "RESCAN PLUG-INS" };
+    juce::Label emptyNoteLabel;    // shown in the plug-in column when there are 0 results (never a silently empty list)
+    juce::Label vettedNoteLabel;   // the checked-list rule, stated in plain words on the library screen
+
     juce::TextButton saveTemplateBtn { "+ SAVE AS TEMPLATE" };
     struct TemplateRow : public juce::Component
     {
@@ -99,8 +103,16 @@ private:
 class SoundCheckComponent : public juce::Component, private juce::Timer
 {
 public:
+    // The last three callbacks (Dec 9 pass, Finding 2) wire step 1's REAL
+    // device chooser to the same device state the Audio Settings page
+    // drives: list the machine's input devices, read the current one, and
+    // apply a choice live. Empty callbacks = offline/bench mode, where
+    // step 1 falls back to the read-only description text.
     SoundCheckComponent (ConsoleServices& services, std::function<juce::String()> getDeviceDescription,
-                         std::function<void (const juce::String&)> onFinished);
+                         std::function<void (const juce::String&)> onFinished,
+                         std::function<juce::StringArray()> listInputDevices = {},
+                         std::function<juce::String()> currentInputDevice = {},
+                         std::function<void (const juce::String&)> chooseInputDevice = {});
     ~SoundCheckComponent() override;
 
     void paint (juce::Graphics&) override;
@@ -110,15 +122,63 @@ private:
     ConsoleServices& svc;
     std::function<juce::String()> deviceDescription;
     std::function<void (const juce::String&)> finished;
+    std::function<juce::StringArray()> listInputDevicesFn;
+    std::function<juce::String()> currentInputDeviceFn;
+    std::function<void (const juce::String&)> chooseInputDeviceFn;
+    juce::ComboBox deviceBox;   // step 1's real interface chooser
+    juce::StringArray deviceBoxItems;
     juce::TextButton saveBtn { "SAVE AS MY FIRST TEMPLATE" };
     juce::TextButton skipBtn { "SKIP FOR NOW" };
     juce::Rectangle<int> levelBarArea;
     float displayPeak = 0.0f, peakSeen = 0.0f;
     bool deviceOk = false, micOk = false, levelOk = false;
     juce::String deviceText, latencyText;
+    void refreshDeviceBox();   // keeps step 1 a visible, styled chooser in EVERY state (incl. the offline fallback)
     void timerCallback() override;
     void drawStep (juce::Graphics&, int x, int y, int width, int number, const juce::String& title, bool done);
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (SoundCheckComponent)
+};
+
+// --- Audio Settings (Dec 9 pass, Finding 2 — the page Sonny hit twice) --------
+// Lists the machine's input and output devices SEPARATELY, offers the
+// buffer sizes, shows the sample rate, and applies every change LIVE via
+// the app layer's setAudioDeviceSetup path. All device access goes through
+// the callbacks MainComponent supplies (it owns the AudioDeviceManager);
+// empty callbacks render the page with an honest "no device" state for the
+// bench renders.
+class AudioSettingsComponent : public juce::Component, private juce::Timer
+{
+public:
+    AudioSettingsComponent (std::function<juce::StringArray (bool)> listDevices,
+                            std::function<juce::String (bool)> currentDevice,
+                            std::function<int()> currentBuffer,
+                            std::function<double()> currentSampleRate,
+                            std::function<bool (const juce::String&, const juce::String&, int)> applySetup,
+                            std::function<void()> onClose);
+    ~AudioSettingsComponent() override;
+
+    void paint (juce::Graphics&) override;
+    void resized() override;
+
+private:
+    std::function<juce::StringArray (bool)> listDevicesFn;
+    std::function<juce::String (bool)> currentDeviceFn;
+    std::function<int()> currentBufferFn;
+    std::function<double()> currentSampleRateFn;
+    std::function<bool (const juce::String&, const juce::String&, int)> applyFn;
+    std::function<void()> closedFn;
+
+    juce::Label titleLabel { {}, "AUDIO SETTINGS" };
+    juce::Label inputCaption { {}, "INPUT DEVICE" }, outputCaption { {}, "OUTPUT DEVICE" };
+    juce::Label bufferCaption { {}, "BUFFER SIZE (SAMPLES)" }, rateCaption { {}, "SAMPLE RATE" };
+    juce::ComboBox inputBox, outputBox, bufferBox;
+    juce::Label rateLabel, autoNoteLabel, restartNoteLabel, statusLabel;
+    juce::TextButton closeBtn { "CLOSE" };
+    juce::StringArray inputItems, outputItems;
+    void refreshLists (bool force = false);
+    void applyCurrentChoices();
+    void timerCallback() override { refreshLists(); }
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (AudioSettingsComponent)
 };
 
 // --- template save dialog --------------------------------------------------------

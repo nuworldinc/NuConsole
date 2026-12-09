@@ -1,4 +1,5 @@
 #include "MainComponent.h"
+#include "AudioDeviceLogic.h"
 
 using namespace ncstyle;
 
@@ -124,6 +125,7 @@ MainComponent::MainComponent (bool live)
     };
     svc->togglePrint = [this] { togglePrint(); };
     svc->isPrinting = [this] { return printEngine.isPrinting(); };
+    svc->rescanPlugins = [this] { startPluginScan(); };
 
     // --- header -------------------------------------------------------------
     wordmark.setText ("NUCONSOLE", juce::dontSendNotification);
@@ -207,6 +209,13 @@ MainComponent::MainComponent (bool live)
     soundCheckBtn.onClick = [this] { showSoundCheck(); };
     addAndMakeVisible (soundCheckBtn);
 
+    audioSettingsBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (0xff1d1d21));
+    audioSettingsBtn.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xff2c2c31));
+    audioSettingsBtn.setColour (juce::TextButton::textColourOffId, dimText());
+    audioSettingsBtn.setColour (juce::TextButton::textColourOnId, creamText());
+    audioSettingsBtn.onClick = [this] { showAudioSettings(); };
+    addAndMakeVisible (audioSettingsBtn);
+
     footerLabel.setText (juce::String::fromUTF8 ("NUWORLD INC \u00B7 WORKING TITLE \u2014 PENDING CLEARANCE \u00B7 INSERTS TAKE ANY PLUG-IN"),
                          juce::dontSendNotification);
     footerLabel.setFont (boldFont (10.5f));
@@ -230,8 +239,21 @@ MainComponent::MainComponent (bool live)
         auto vetted = juce::File::getSpecialLocation (juce::File::currentApplicationFile)
                           .getSiblingFile ("vetted-plugins.txt");
         if (vetted.existsAsFile()) host.loadVettedList (vetted);
+        loadAudioSettings();
         deviceManager.initialiseWithDefaultDevices (8, 8);
         deviceManager.addAudioCallback (this);
+        deviceManager.addChangeListener (this);
+        // Sonny's auto-detect rule, applied at startup: if an external
+        // interface is connected it becomes the main source on its own —
+        // never sit on the laptop's built-in sound while one is plugged in
+        // (the run #4 Realtek photo is exactly the failure this prevents).
+        applyAutoDevicePreference();
+        // Finding 5 fix: the live app now actually SCANS the standard VST3
+        // folders (run #4 never called the scanner in the live path, so the
+        // library opened empty). Off-thread, after the window exists, so
+        // startup is never blocked; a crashing plug-in blacklists via the
+        // out-of-process helper, never hangs the app.
+        startPluginScan();
         if (! appDataDir.getChildFile ("soundcheck-done").existsAsFile())
             showSoundCheck();
     }
@@ -242,6 +264,7 @@ MainComponent::~MainComponent()
     stopTimer();
     if (liveDevice)
     {
+        deviceManager.removeChangeListener (this);
         deviceManager.removeAudioCallback (this);
         // Remember the session for next launch.
         auto data = svc->captureState (svc->currentStateName);
@@ -381,13 +404,16 @@ void MainComponent::resized()
     printBtn->setBounds (printCol.removeFromLeft (54).withSizeKeepingCentre (50, 50).translated (0, 12));
     printCaption.setBounds (printCol.withTrimmedTop (26));
     auto stack = h.removeFromRight (118);
-    addBusBtn.setBounds (stack.removeFromTop (44).withTrimmedTop (18));
-    soundCheckBtn.setBounds (stack.removeFromTop (24));
+    addBusBtn.setBounds (stack.removeFromTop (36).withTrimmedTop (12));
+    soundCheckBtn.setBounds (stack.removeFromTop (22));
+    stack.removeFromTop (2);
+    audioSettingsBtn.setBounds (stack.removeFromTop (22));
     libraryBtn->setBounds (h.removeFromRight (64).withSizeKeepingCentre (58, 58).translated (0, 10));
 
     layoutBoard();
     if (library != nullptr) library->setBounds (getLocalBounds());
     if (soundCheck != nullptr) soundCheck->setBounds (getLocalBounds());
+    if (audioSettings != nullptr) audioSettings->setBounds (getLocalBounds());
     if (templateDialog != nullptr) templateDialog->setBounds (getLocalBounds());
 }
 
@@ -429,7 +455,13 @@ void MainComponent::showSoundCheck()
             soundCheck->setVisible (false);
             soundCheck.reset();
             if (library != nullptr) library->refreshLibrary();
-        });
+        },
+        // Step 1 is a REAL chooser now (Finding 2): the machine's input
+        // devices, the current one, and a live apply — the same device
+        // state the Audio Settings page drives.
+        [this] { return availableDeviceNames (true); },
+        [this] { return currentDeviceName (true); },
+        [this] (const juce::String& name) { applyDeviceChoice (name, currentDeviceName (false), 0); });
     addAndMakeVisible (*soundCheck);
     soundCheck->setBounds (getLocalBounds());
     soundCheck->toFront (true);
@@ -448,6 +480,173 @@ void MainComponent::showTemplateSaveDialog()
     templateDialog->setBounds (getLocalBounds());
     templateDialog->toFront (true);
     templateDialog->getNameEditor().grabKeyboardFocus();
+}
+
+void MainComponent::showAudioSettings()
+{
+    audioSettings = std::make_unique<AudioSettingsComponent> (
+        [this] (bool input) { return availableDeviceNames (input); },
+        [this] (bool input) { return currentDeviceName (input); },
+        [this] { return engine.bufferSizeSamples.load(); },
+        [this] { return engine.getSampleRate(); },
+        [this] (const juce::String& in, const juce::String& out, int buf)
+        { return applyDeviceChoice (in, out, buf); },
+        [this]
+        {
+            audioSettings->setVisible (false);
+            audioSettings.reset();
+        });
+    addAndMakeVisible (*audioSettings);
+    audioSettings->setBounds (getLocalBounds());
+    audioSettings->toFront (true);
+}
+
+//==============================================================================
+// Audio device management (Dec 9 pass, Finding 2)
+//==============================================================================
+juce::StringArray MainComponent::availableDeviceNames (bool input) const
+{
+    juce::StringArray names;
+    for (auto* type : const_cast<juce::AudioDeviceManager&> (deviceManager).getAvailableDeviceTypes())
+    {
+        if (type == nullptr) continue;
+        type->scanForDevices();
+        for (auto& n : type->getDeviceNames (input))
+            names.addIfNotAlreadyThere (n);
+    }
+    return names;
+}
+
+juce::String MainComponent::currentDeviceName (bool input) const
+{
+    auto setup = const_cast<juce::AudioDeviceManager&> (deviceManager).getAudioDeviceSetup();
+    return input ? setup.inputDeviceName : setup.outputDeviceName;
+}
+
+void MainComponent::loadAudioSettings()
+{
+    auto file = appDataDir.getChildFile ("audio-settings.xml");
+    auto xml = juce::XmlDocument::parse (file);
+    if (xml == nullptr) return;
+    savedInputDevice = xml->getStringAttribute ("input");
+    savedOutputDevice = xml->getStringAttribute ("output");
+    savedBufferSize = xml->getIntAttribute ("buffer", 0);
+}
+
+void MainComponent::saveAudioSettings()
+{
+    juce::XmlElement xml ("AUDIO_SETTINGS");
+    xml.setAttribute ("input", savedInputDevice);
+    xml.setAttribute ("output", savedOutputDevice);
+    xml.setAttribute ("buffer", savedBufferSize);
+    xml.writeTo (appDataDir.getChildFile ("audio-settings.xml"));
+}
+
+bool MainComponent::applyDeviceChoice (const juce::String& inputName, const juce::String& outputName,
+                                       int bufferSize)
+{
+    if (! liveDevice)
+    {
+        // Offline/bench: record the choice and mirror the buffer into the
+        // engine's session facts so renders and readouts stay honest.
+        if (inputName.isNotEmpty()) savedInputDevice = inputName;
+        if (outputName.isNotEmpty()) savedOutputDevice = outputName;
+        if (bufferSize > 0) { savedBufferSize = bufferSize; engine.bufferSizeSamples = bufferSize; }
+        return true;
+    }
+    applyingDeviceSetup = true;
+    // Find the device type that offers the chosen names (prefer the
+    // current type) and switch to it first if needed — a name from another
+    // type (e.g. an ASIO interface while on Windows Audio) must still work.
+    auto* currentType = deviceManager.getCurrentDeviceTypeObject();
+    juce::AudioIODeviceType* chosenType = nullptr;
+    for (auto* type : deviceManager.getAvailableDeviceTypes())
+    {
+        if (type == nullptr) continue;
+        type->scanForDevices();
+        const bool hasIn = inputName.isEmpty() || type->getDeviceNames (true).contains (inputName);
+        const bool hasOut = outputName.isEmpty() || type->getDeviceNames (false).contains (outputName);
+        if (hasIn && hasOut)
+        {
+            chosenType = type;
+            if (type == currentType) break;
+        }
+    }
+    if (chosenType != nullptr && chosenType != currentType)
+        deviceManager.setCurrentAudioDeviceType (chosenType->getTypeName(), true);
+
+    auto setup = deviceManager.getAudioDeviceSetup();
+    if (inputName.isNotEmpty()) setup.inputDeviceName = inputName;
+    if (outputName.isNotEmpty()) setup.outputDeviceName = outputName;
+    if (bufferSize > 0) setup.bufferSize = bufferSize;
+    const auto error = deviceManager.setAudioDeviceSetup (setup, true);
+    applyingDeviceSetup = false;
+    if (error.isNotEmpty())
+    {
+        // The choice is still saved: the settings page says plainly that a
+        // driver refused the live switch and a restart will use the choice.
+        savedInputDevice = setup.inputDeviceName;
+        savedOutputDevice = setup.outputDeviceName;
+        savedBufferSize = setup.bufferSize;
+        saveAudioSettings();
+        return false;
+    }
+    savedInputDevice = setup.inputDeviceName;
+    savedOutputDevice = setup.outputDeviceName;
+    savedBufferSize = setup.bufferSize;
+    saveAudioSettings();
+    return true;
+}
+
+void MainComponent::applyAutoDevicePreference()
+{
+    if (! liveDevice || applyingDeviceSetup) return;
+    auto setup = deviceManager.getAudioDeviceSetup();
+    // The "current" passed to the picker is the saved choice when the live
+    // setup is a built-in device: a stale saved laptop name must not beat a
+    // connected interface, and the picker already prefers any external.
+    const auto wantIn = AudioDeviceLogic::pickPreferredDevice (
+        availableDeviceNames (true),
+        AudioDeviceLogic::isBuiltInDevice (setup.inputDeviceName) && savedInputDevice.isNotEmpty()
+            ? savedInputDevice : setup.inputDeviceName);
+    const auto wantOut = AudioDeviceLogic::pickPreferredDevice (
+        availableDeviceNames (false),
+        AudioDeviceLogic::isBuiltInDevice (setup.outputDeviceName) && savedOutputDevice.isNotEmpty()
+            ? savedOutputDevice : setup.outputDeviceName);
+    const int wantBuf = savedBufferSize > 0 ? savedBufferSize : setup.bufferSize;
+    if ((wantIn.isNotEmpty() && wantIn != setup.inputDeviceName)
+        || (wantOut.isNotEmpty() && wantOut != setup.outputDeviceName)
+        || wantBuf != setup.bufferSize)
+        applyDeviceChoice (wantIn.isNotEmpty() ? wantIn : setup.inputDeviceName,
+                           wantOut.isNotEmpty() ? wantOut : setup.outputDeviceName,
+                           wantBuf);
+}
+
+void MainComponent::changeListenerCallback (juce::ChangeBroadcaster*)
+{
+    // A device arrived or left while the console is open: re-run the
+    // auto-detect rule (on the message thread, and never in the middle of
+    // one of our own switches).
+    if (! liveDevice || applyingDeviceSetup) return;
+    juce::Component::SafePointer<MainComponent> safe (this);
+    juce::MessageManager::callAsync ([safe]
+    {
+        if (safe != nullptr) safe->applyAutoDevicePreference();
+    });
+}
+
+void MainComponent::startPluginScan()
+{
+    // Off-thread scan of the standard VST3 folders; the out-of-process
+    // helper contains any crashing plug-in (it blacklists, never hangs).
+    juce::Thread::launch ([this]
+    {
+        host.scanDefaultFolders();
+        juce::MessageManager::callAsync ([this]
+        {
+            if (library != nullptr) library->refreshLibrary();
+        });
+    });
 }
 
 juce::String MainComponent::deviceDescription() const
@@ -649,7 +848,10 @@ void MainComponent::pumpAudio (const float* const* inputChannelData, int numInpu
 
     // Monitor -> main pair; cue -> outputs 3/4; print (your-DAW-bound) ->
     // the selected pair (default outputs 5/6, the virtual 1/2 pair).
+    // Strips routed straight to Virtual 3/4 land on outputs 7/8, unless the
+    // master pair selector is using that pair itself.
     const int pair = engine.masterOutputChannelPair.load();
+    const auto& v34 = engine.getVirtual34Tap();
     for (int c = 0; c < numOutputChannels; ++c)
     {
         if (outputChannelData[c] == nullptr) continue;
@@ -659,6 +861,12 @@ void MainComponent::pumpAudio (const float* const* inputChannelData, int numInpu
             juce::FloatVectorOperations::copy (outputChannelData[c], printBuf.getReadPointer (c - pair), numSamples);
         else if (c == 2 || c == 3)
             juce::FloatVectorOperations::copy (outputChannelData[c], cueBuf.getReadPointer (c - 2), numSamples);
+        else if ((c == 6 || c == 7) && pair != 6 && v34.getNumChannels() > (c - 6))
+        {
+            const auto* src = v34.getReadPointer (c - 6);
+            auto* dst = outputChannelData[c];
+            for (int i = 0; i < numSamples; ++i) dst[i] = (float) src[i];
+        }
         else
             juce::FloatVectorOperations::clear (outputChannelData[c], numSamples);
     }

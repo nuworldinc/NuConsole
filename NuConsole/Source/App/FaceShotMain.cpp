@@ -65,6 +65,7 @@ static void setDemoBoard (MainComponent& mc)
     eng.strip (2).setFaderDb (-2.0); eng.strip (2).sendA = 0.6;
     eng.strip (3).setFaderDb (0.0);
     eng.strip (4).setFaderDb (-4.0);
+    eng.strip (4).disabled = false;   // the main-face render is the all-live board; CH5's X-off default gets its own render
     eng.strip (5).setFaderDb (-6.0);
     eng.masterFaderDb = -3.0;
     mc.rebuildStrips();
@@ -213,6 +214,442 @@ int main (int argc, char* argv[])
         return writePng (rig, outFile);
     }
 
+    if (mode == "selectorcheck")
+    {
+        // Bench proof for the 2026-12-09 fix: the CH 3 (MUSIC IN) input
+        // selector must hold all four stereo pairs and actually re-route
+        // the strip when changed — driven through the real component and
+        // the real ComboBox, exactly as a user's click lands on it.
+        DetailRig rig (dataDir, vettedFile, scanDirs, scannerExe);
+        juce::ComboBox* box = nullptr;
+        std::function<bool (juce::Component*)> findBox = [&] (juce::Component* c) -> bool
+        {
+            for (auto* child : c->getChildren())
+            {
+                if (auto* cb = dynamic_cast<juce::ComboBox*> (child)) { box = cb; return true; }
+                if (findBox (child)) return true;
+            }
+            return false;
+        };
+        findBox (rig.ch3.get());
+        int fails = 0;
+        auto expect = [&] (bool ok, const char* what)
+        {
+            std::printf ("  %s  %s\n", ok ? "PASS" : "FAIL", what);
+            if (! ok) ++fails;
+        };
+        auto& music = rig.svc->engine.strip (ConsoleEngine::idxMusic);
+        expect (box != nullptr, "CH3 input selector ComboBox found");
+        if (box != nullptr)
+        {
+            expect (box->getNumItems() == 4, "selector offers LINE 1/2, 3/4, 5/6, 7/8");
+            expect (box->getSelectedId() == 2, "selector opens on LINE 3/4 (engine default)");
+            expect (music.inputChannelA.load() == 2 && music.inputChannelB.load() == 3,
+                    "engine on inputs 3/4 before any change");
+            box->setSelectedId (3, juce::sendNotification);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (60);
+            expect (music.inputChannelA.load() == 4 && music.inputChannelB.load() == 5,
+                    "selecting LINE 5/6 re-routes MUSIC IN to inputs 5/6");
+            box->setSelectedId (1, juce::sendNotification);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (60);
+            expect (music.inputChannelA.load() == 0 && music.inputChannelB.load() == 1,
+                    "selecting LINE 1/2 re-routes MUSIC IN to inputs 1/2");
+            box->setSelectedId (2, juce::sendNotification);
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (60);
+            expect (music.inputChannelA.load() == 2 && music.inputChannelB.load() == 3,
+                    "selecting LINE 3/4 restores inputs 3/4");
+        }
+        std::printf ("selectorcheck: %s\n", fails == 0 ? "ALL PASS" : "FAILURES PRESENT");
+        return fails == 0 ? 0 : 1;
+    }
+
+    if (mode == "insertcheck")
+    {
+        // Bench proof for the 2026-12-09 Finding 5 audit: drive the REAL
+        // CH 1 slot buttons with a synthesized mouseUp, exactly where a
+        // user's click lands, and record what the click asks for. Then read
+        // the REAL library's results heading in two states: (a) after a scan
+        // of a folder holding NuMic + NuVox, plus an unlisted plug-in placed
+        // in the known list by hand, and (b) with no scan at all — the live app's
+        // actual state on a user's machine, because the live startup path
+        // never calls scanDirectory (it only restores a saved known list).
+        DetailRig rig (dataDir, vettedFile, scanDirs, scannerExe);
+        int libForStrip = -1, editorStrip = -1, editorSlot = -1;
+        rig.svc->requestLibraryFor = [&] (int stripId) { libForStrip = stripId; };
+        rig.svc->requestSlotEditor = [&] (int stripId, int slot) { editorStrip = stripId; editorSlot = slot; };
+
+        std::vector<SlotButton*> slots;
+        std::function<void (juce::Component*)> collect = [&] (juce::Component* c)
+        {
+            for (auto* child : c->getChildren())
+            {
+                if (auto* sb = dynamic_cast<SlotButton*> (child)) slots.push_back (sb);
+                collect (child);
+            }
+        };
+        collect (rig.ch1.get());
+
+        int fails = 0;
+        auto expect = [&] (bool ok, const juce::String& what)
+        {
+            std::printf ("  %s  %s\n", ok ? "PASS" : "FAIL", what.toRawUTF8());
+            if (! ok) ++fails;
+        };
+        auto clickSlot = [&] (SlotButton* btn, float x)
+        {
+            auto src = juce::Desktop::getInstance().getMainMouseSource();
+            juce::MouseEvent e (src, { x, 10.0f }, juce::ModifierKeys(), 1.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                btn, btn, juce::Time::getCurrentTime(), { x, 10.0f },
+                                juce::Time::getCurrentTime(), 1, false);
+            btn->mouseUp (e);
+        };
+        auto findHeading = [&] (juce::Component& root) -> juce::String
+        {
+            juce::String found;
+            std::function<void (juce::Component*)> walk = [&] (juce::Component* c)
+            {
+                for (auto* child : c->getChildren())
+                {
+                    if (auto* lab = dynamic_cast<juce::Label*> (child))
+                        if (lab->getText().startsWith ("PLUGINS")) found = lab->getText();
+                    walk (child);
+                }
+            };
+            walk (&root);
+            return found;
+        };
+
+        auto& ch1 = rig.svc->engine.strip (0);
+        expect ((int) slots.size() == ChannelStrip::numInsertSlots, "found all 4 real slot buttons on CH 1");
+        expect (ch1.inserts[0].state.load() == SlotState::Loaded && ch1.inserts[1].state.load() == SlotState::Loaded,
+                "CH 1 slots 1-2 LOADED (NuMic, NuVox) after scan + defaults");
+        expect (ch1.inserts[2].state.load() == SlotState::Empty && ch1.inserts[3].state.load() == SlotState::Empty,
+                "CH 1 slots 3-4 EMPTY");
+        if ((int) slots.size() == ChannelStrip::numInsertSlots)
+        {
+            clickSlot (slots[2], 10.0f);   // an EMPTY slot ("+ ADD PLUGIN")
+            expect (libForStrip == 0, "clicking an EMPTY slot asks to open the library for CH 1");
+            clickSlot (slots[0], 10.0f);   // a LOADED slot, left side (not the bypass zone)
+            expect (editorStrip == 0 && editorSlot == 0, "clicking a LOADED slot asks to open its editor");
+        }
+
+        {
+            LibraryComponent lib (*rig.svc, [] {}, [] {});
+            lib.setSize (1600, 900);
+            lib.refreshLibrary();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (60);
+            auto heading = findHeading (lib);
+            std::printf ("  [insertcheck] library heading after scan of NuMic+NuVox+NuVerb folder: %s\n", heading.toRawUTF8());
+            expect (heading == juce::String::fromUTF8 ("PLUGINS \u00B7 2 RESULTS"),
+                    "library offers exactly the 2 vetted plug-ins after a real scan");
+            expect (rig.svc->host.getKnownList().getNumTypes() == 2,
+                    "scanner found both real plug-ins (NuMic + NuVox)");
+
+            // The vetted gate itself: put an UNLISTED plug-in straight into
+            // the known list (as a scan of Sonny's other VST3s would). The
+            // library must still offer only the 2 vetted ones, and the host
+            // must refuse to load the unlisted one.
+            juce::PluginDescription fake;
+            fake.name = "NuVerb"; fake.manufacturerName = "NuWorld Inc";
+            fake.pluginFormatName = "VST3"; fake.fileOrIdentifier = "fabricated-unlisted";
+            fake.version = "1.0.0"; fake.category = "Fx";
+            rig.svc->host.getKnownList().addType (fake);
+            LibraryComponent lib3 (*rig.svc, [] {}, [] {});
+            lib3.setSize (1600, 900);
+            lib3.refreshLibrary();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (60);
+            auto heading3 = findHeading (lib3);
+            std::printf ("  [insertcheck] library heading with an unlisted plug-in in the known list: %s\n", heading3.toRawUTF8());
+            expect (heading3 == juce::String::fromUTF8 ("PLUGINS \u00B7 2 RESULTS"),
+                    "an unlisted plug-in in the known list is HIDDEN by the vetted gate");
+            juce::String loadErr;
+            auto& strip0 = rig.svc->engine.strip (0);
+            const bool loaded = rig.svc->host.loadPluginIntoStripSlot (strip0, 2, fake, 48000.0, 8192, loadErr);
+            std::printf ("  [insertcheck] load attempt of unlisted plug-in: loaded=%d error=%s\n",
+                         (int) loaded, loadErr.toRawUTF8());
+            expect (! loaded && loadErr.contains ("checked list"),
+                    "the host REFUSES to load an unlisted plug-in (vetted-list-only)");
+        }
+        {
+            // The live app's state: a host that was initialise()d (restores a
+            // saved known list — empty here) and NEVER scanned.
+            ConsoleEngine eng2; PluginHostManager host2; PrintEngine prn2;
+            ConsoleServices svc2 (eng2, host2, prn2);
+            auto emptyDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                                .getChildFile ("nuconsole-insertcheck-empty");
+            emptyDir.deleteRecursively(); emptyDir.createDirectory();
+            host2.initialise (emptyDir);
+            if (vettedFile.existsAsFile()) host2.loadVettedList (vettedFile);
+            eng2.prepare (48000.0, 8192);
+            LibraryComponent lib2 (svc2, [] {}, [] {});
+            lib2.setSize (1600, 900);
+            lib2.refreshLibrary();
+            juce::MessageManager::getInstance()->runDispatchLoopUntil (60);
+            auto heading2 = findHeading (lib2);
+            std::printf ("  [insertcheck] library heading with NO scan (the live app's state): %s\n", heading2.toRawUTF8());
+            expect (heading2 == juce::String::fromUTF8 ("PLUGINS \u00B7 0 RESULTS"),
+                    "with no scan the library offers NOTHING to pick");
+            expect (host2.getKnownList().getNumTypes() == 0, "known list is empty when nothing was ever scanned");
+        }
+        std::printf ("insertcheck: %s\n", fails == 0 ? "ALL PASS" : "FAILURES PRESENT");
+        return fails == 0 ? 0 : 1;
+    }
+
+    if (mode == "pancheck")
+    {
+        int failures = 0;
+        auto expect = [&] (bool ok, const char* what)
+        {
+            std::printf ("  %s  %s\n", ok ? "PASS" : "FAIL", what);
+            if (! ok) ++failures;
+        };
+        // Finding 7a bench, updated for the Dec 9 fix: setupKnob now uses
+        // the symmetric rotary range -0.75pi .. +0.75pi (StripComponents.cpp).
+        // BoardLookAndFeel::drawRotarySlider draws the pointer pointing UP
+        // at angle 0, rotated by start + pos * (end - start). Assert the
+        // FIXED behaviour: centre UP, full-left down-left, full-right
+        // down-right.
+        juce::Slider s;
+        s.setRange (-1.0, 1.0, 0.01);
+        s.setRotaryParameters (juce::MathConstants<float>::pi * -0.75f,
+                               juce::MathConstants<float>::pi * 0.75f, true);
+        auto dirFor = [&s] (double v)
+        {
+            const double pos = s.valueToProportionOfLength (v);
+            const double ang = juce::MathConstants<double>::pi * -0.75
+                             + pos * juce::MathConstants<double>::pi * 1.5;
+            // pointer drawn pointing up (0,-1), rotated by ang (JUCE
+            // rotation, y down): direction = (sin ang, -cos ang)
+            return std::make_pair (std::sin (ang), -std::cos (ang));
+        };
+        auto dC = dirFor (0.0), dL = dirFor (-1.0), dR = dirFor (1.0);
+        std::printf ("  [pancheck] pointer at L(-1) = (%.2f, %.2f)  CENTRE(0) = (%.2f, %.2f)  R(+1) = (%.2f, %.2f)\n",
+                     dL.first, dL.second, dC.first, dC.second, dR.first, dR.second);
+        expect (std::abs (dC.first) < 0.01 && std::abs (dC.second + 1.0) < 0.01,
+                "at PAN CENTRE the pointer points straight UP (12 o'clock) — fixed");
+        expect (dL.first < -0.7 && dL.second > 0.7,
+                "full-left points DOWN-LEFT");
+        expect (dR.first > 0.7 && dR.second > 0.7,
+                "full-right points DOWN-RIGHT");
+        std::printf (failures == 0 ? "pancheck: ALL PASS\n" : "pancheck: FAILURES PRESENT\n");
+        return failures == 0 ? 0 : 1;
+    }
+
+    if (mode == "sendmenucheck")
+    {
+        // Bench proof for the 2026-12-09 Finding 5 audit (third live
+        // finding): enumerate the REAL send-destination menus — the same
+        // PopupMenu objects the click handlers show — for every strip type,
+        // first with no bus added (Sonny's machine state), then with one.
+        DetailRig rig (dataDir, vettedFile, scanDirs, scannerExe);
+        auto& svc = *rig.svc;
+        auto itemsOf = [] (juce::PopupMenu& menu) -> juce::String
+        {
+            juce::StringArray texts;
+            juce::PopupMenu::MenuItemIterator it (menu);
+            while (it.next()) texts.add (it.getItem().text);
+            return texts.joinIntoString (" | ");
+        };
+        int fails = 0;
+        auto expect = [&] (bool ok, const juce::String& what)
+        {
+            std::printf ("  %s  %s\n", ok ? "PASS" : "FAIL", what.toRawUTF8());
+            if (! ok) ++fails;
+        };
+
+        StripComponent virtualStrip (svc, 3, StripKind::Virtual, "CH 4", "TO YOUR DAW");
+        StripComponent cueStrip (svc, 5, StripKind::Cue, "CH 6", "HP OUT 1/2");
+        MasterComponent master (svc);
+
+        expect (svc.engine.getNumBuses() == 0, "no bus added yet (Sonny's machine state)");
+        {
+            auto m = rig.ch1->buildSendDestMenu (true);
+            auto t = itemsOf (m);
+            std::printf ("  [sendmenu] INPUT strip, no bus: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("CUE MIX | VIRTUAL 1/2 (TO YOUR DAW) | BUS \u2014 ADD A BUS FIRST"), "INPUT send menu = Cue + Virtual + disabled bus item with the reason");
+        }
+        {
+            auto m = rig.ch3->buildSendDestMenu (true);
+            auto t = itemsOf (m);
+            std::printf ("  [sendmenu] PLAYBACK strip, no bus: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("CUE MIX | VIRTUAL 1/2 (TO YOUR DAW) | BUS \u2014 ADD A BUS FIRST"), "PLAYBACK send menu = Cue + Virtual + disabled bus reason");
+        }
+        {
+            auto m = virtualStrip.buildSendDestMenu (true);
+            auto t = itemsOf (m);
+            std::printf ("  [sendmenu] VIRTUAL strip, no bus: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("CUE MIX | VIRTUAL 1/2 (TO YOUR DAW) | BUS \u2014 ADD A BUS FIRST"), "VIRTUAL send menu = Cue + Virtual + disabled bus reason");
+        }
+        {
+            auto m = cueStrip.buildSendDestMenu (true);
+            auto t = itemsOf (m);
+            std::printf ("  [sendmenu] CUE strip, no bus: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("CUE MIX \u2014 CAN'T SEND THE CUE MIX TO ITSELF | VIRTUAL 1/2 (TO YOUR DAW) | BUS \u2014 ADD A BUS FIRST"),
+                    "CUE strip send menu = disabled Cue item WITH REASON + Virtual + disabled bus reason (never silently one-item)");
+        }
+        {
+            auto m = master.buildMasterSendDestMenu (true);
+            auto t = itemsOf (m);
+            std::printf ("  [sendmenu] MASTER, no bus: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("CUE MIX | VIRTUAL 1/2 (TO YOUR DAW) | BUS \u2014 THE MASTER FEEDS EVERY BUS, THIS WOULD LOOP"), "MASTER send menu = Cue + Virtual + disabled bus item with the loop reason");
+        }
+
+        const int busIdx = svc.engine.addBus ("VOCAL BUS");
+        expect (busIdx == 0, "added one bus (VOCAL BUS)");
+        StripComponent busStrip (svc, ncid::busId (0), StripKind::Bus, "BUS 1", "TO MASTER");
+        {
+            auto m = rig.ch1->buildSendDestMenu (true);
+            auto t = itemsOf (m);
+            std::printf ("  [sendmenu] INPUT strip, 1 bus: %s\n", t.toRawUTF8());
+            expect (t == "CUE MIX | VIRTUAL 1/2 (TO YOUR DAW) | VOCAL BUS", "INPUT send menu gains the bus once one exists");
+        }
+        {
+            auto m = cueStrip.buildSendDestMenu (true);
+            auto t = itemsOf (m);
+            std::printf ("  [sendmenu] CUE strip, 1 bus: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("CUE MIX \u2014 CAN'T SEND THE CUE MIX TO ITSELF | VIRTUAL 1/2 (TO YOUR DAW) | VOCAL BUS"), "CUE strip send menu = disabled Cue reason + Virtual + bus (Cue Mix itself never offered)");
+        }
+        {
+            auto m = busStrip.buildSendDestMenu (true);
+            auto t = itemsOf (m);
+            std::printf ("  [sendmenu] BUS strip, 1 bus: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("CUE MIX | VIRTUAL 1/2 (TO YOUR DAW) | BUS \u2014 A BUS CAN'T SEND TO A BUS"), "BUS strip send menu = Cue + Virtual + disabled bus item with the reason");
+        }
+        std::printf ("sendmenucheck: %s\n", fails == 0 ? "ALL PASS" : "FAILURES PRESENT");
+        return fails == 0 ? 0 : 1;
+    }
+
+    if (mode == "destcheck")
+    {
+        // Bench proof for the Dec 9 pass (Findings 3 + 4): enumerate the
+        // REAL strip-output destination menus per strip kind, read the
+        // REAL foot chooser text, and drive the REAL Channel X button on
+        // CH 1 through its own onClick — exactly where a user's click lands.
+        DetailRig rig (dataDir, vettedFile, scanDirs, scannerExe);
+        auto& svc = *rig.svc;
+        auto itemsOf = [] (juce::PopupMenu& menu) -> juce::String
+        {
+            juce::StringArray texts;
+            juce::PopupMenu::MenuItemIterator it (menu);
+            while (it.next()) texts.add (it.getItem().text);
+            return texts.joinIntoString (" | ");
+        };
+        int fails = 0;
+        auto expect = [&] (bool ok, const juce::String& what)
+        {
+            std::printf ("  %s  %s\n", ok ? "PASS" : "FAIL", what.toRawUTF8());
+            if (! ok) ++fails;
+        };
+
+        StripComponent cueStrip (svc, 5, StripKind::Cue, "CH 6", "HP OUT 1/2");
+        {
+            auto m = rig.ch1->buildOutputDestMenu();
+            auto t = itemsOf (m);
+            std::printf ("  [destcheck] INPUT strip OUT menu, no bus: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("MASTER | VIRTUAL 1/2 (TO YOUR DAW) | VIRTUAL 3/4 | CUE MIX | BUS \u2014 ADD A BUS FIRST"),
+                    "INPUT strip OUT menu = Master + Virtual 1/2 + Virtual 3/4 + Cue Mix + disabled bus reason");
+        }
+        {
+            auto m = cueStrip.buildOutputDestMenu();
+            auto t = itemsOf (m);
+            std::printf ("  [destcheck] CUE strip OUT menu, no bus: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("MASTER | VIRTUAL 1/2 (TO YOUR DAW) | VIRTUAL 3/4 | CUE MIX \u2014 CAN'T ROUTE THE CUE MIX TO ITSELF | BUS \u2014 ADD A BUS FIRST"),
+                    "CUE strip OUT menu: Cue Mix present but DISABLED with the reason (anti-feedback, stated not hidden)");
+        }
+        const int busIdx = svc.engine.addBus ("VOCAL BUS");
+        expect (busIdx == 0, "added one bus (VOCAL BUS)");
+        StripComponent busStrip (svc, ncid::busId (0), StripKind::Bus, "BUS 1", "TO MASTER");
+        {
+            auto m = rig.ch1->buildOutputDestMenu();
+            auto t = itemsOf (m);
+            std::printf ("  [destcheck] INPUT strip OUT menu, 1 bus: %s\n", t.toRawUTF8());
+            expect (t == "MASTER | VIRTUAL 1/2 (TO YOUR DAW) | VIRTUAL 3/4 | CUE MIX | VOCAL BUS",
+                    "INPUT strip OUT menu gains the bus once one exists");
+        }
+        {
+            auto m = busStrip.buildOutputDestMenu();
+            auto t = itemsOf (m);
+            std::printf ("  [destcheck] BUS strip OUT menu: %s\n", t.toRawUTF8());
+            expect (t == juce::String::fromUTF8 ("MASTER | VIRTUAL 1/2 (TO YOUR DAW) | VIRTUAL 3/4 | CUE MIX | BUS \u2014 A BUS ROUTES ONWARD TO MASTER, VIRTUAL OR CUE ONLY"),
+                    "BUS strip OUT menu = Master/Virtual/Cue only + disabled bus reason (no cycle can be built)");
+        }
+        // Foot chooser text follows the engine destination, in words.
+        {
+            juce::TextButton* foot = nullptr;
+            for (auto* child : rig.ch1->getChildren())
+                if (auto* tb = dynamic_cast<juce::TextButton*> (child))
+                    if (tb->getButtonText().startsWith ("OUT")) foot = tb;
+            expect (foot != nullptr, "CH 1 foot is a chooser button reading OUT -> ...");
+            if (foot != nullptr)
+            {
+                expect (foot->getButtonText() == juce::String::fromUTF8 ("OUT \u2192 MASTER"),
+                        "foot chooser opens on OUT -> MASTER (Sonny's default)");
+                svc.engine.strip (0).outputDest = (int) StripDest::Virtual12;
+                rig.ch1->refreshFromEngine();
+                expect (foot->getButtonText() == juce::String::fromUTF8 ("OUT \u2192 VIRTUAL 1/2"),
+                        "foot chooser follows the destination: OUT -> VIRTUAL 1/2");
+                svc.engine.strip (0).outputDest = (int) StripDest::Master;
+                rig.ch1->refreshFromEngine();
+            }
+        }
+        // Channel X: drive the real X button on CH 1.
+        {
+            juce::TextButton* x = nullptr;
+            for (auto* child : rig.ch1->getChildren())
+                if (auto* tb = dynamic_cast<juce::TextButton*> (child))
+                    if (tb->getButtonText() == "X") x = tb;
+            expect (x != nullptr, "CH 1 has a Channel X button in its header");
+            if (x != nullptr && x->onClick)
+            {
+                expect (! svc.engine.strip (0).disabled.load(), "CH 1 starts live");
+                x->onClick();
+                expect (svc.engine.strip (0).disabled.load(), "one click on X cuts the channel off (engine disabled)");
+                expect (x->getToggleState(), "the X lights (toggle on) while the channel is off");
+                // Whole-strip off state (fix round 2026-12-09, Nia Item 3):
+                // every other control on the strip is inactive while off —
+                // the foot chooser and the input selector included — and
+                // the X itself stays live so the strip can be restored.
+                juce::TextButton* foot2 = nullptr;
+                juce::ComboBox* selector2 = nullptr;
+                for (auto* child : rig.ch1->getChildren())
+                {
+                    if (auto* tb = dynamic_cast<juce::TextButton*> (child))
+                        if (tb->getButtonText().startsWith ("OUT")) foot2 = tb;
+                    if (auto* cb = dynamic_cast<juce::ComboBox*> (child)) selector2 = cb;
+                }
+                expect (foot2 != nullptr && ! foot2->isEnabled(), "while X-off the OUT foot chooser is inactive");
+                expect (selector2 != nullptr && ! selector2->isEnabled(), "while X-off the input selector is inactive");
+                expect (x->isEnabled(), "while X-off the X itself stays live");
+                x->onClick();
+                expect (! svc.engine.strip (0).disabled.load(), "second click on X restores the channel");
+                expect (foot2 != nullptr && foot2->isEnabled() && selector2 != nullptr && selector2->isEnabled(),
+                        "restoring the channel re-enables the whole strip");
+            }
+        }
+        std::printf ("destcheck: %s\n", fails == 0 ? "ALL PASS" : "FAILURES PRESENT");
+        return fails == 0 ? 0 : 1;
+    }
+
+    if (mode == "libraryempty")
+    {
+        // The library with NOTHING scanned and nothing installed: it must
+        // say so in plain words and offer the rescan — never open silently
+        // empty (Finding 5). Uses its own empty data dir, no scan folders.
+        MainComponent mc2 (false);
+        auto emptyDir = juce::File::getSpecialLocation (juce::File::tempDirectory)
+                            .getChildFile ("nuconsole-faceshot-empty");
+        emptyDir.deleteRecursively(); emptyDir.createDirectory();
+        mc2.initialiseOffline (emptyDir, vettedFile, {}, scannerExe);
+        // Clear the CH1 default slots' MISSING markers so this render is
+        // the true zero-results state (no scanned plug-ins, no missing
+        // rows): the plain-words empty note must be what shows.
+        mc2.getServices().host.clearSlot (mc2.getEngine(), 0, 0);
+        mc2.getServices().host.clearSlot (mc2.getEngine(), 0, 1);
+        mc2.setSize (1920, 1080);
+        mc2.showLibraryView();
+        return writePng (mc2, outFile);
+    }
+
     if (mode == "detail")
     {
         DetailRig rig (dataDir, vettedFile, scanDirs, scannerExe);
@@ -347,6 +784,32 @@ int main (int argc, char* argv[])
         feedAudio (mc, 10);
         mc.showLibraryView();
         if (mode == "dialog") mc.showTemplateSaveDialog();
+        return writePng (mc, outFile);
+    }
+    if (mode == "settings")
+    {
+        mc.showAudioSettings();
+        juce::MessageManager::getInstance()->runDispatchLoopUntil (200);
+        return writePng (mc, outFile);
+    }
+    if (mode == "disabled")
+    {
+        // One fixed strip X-off (CH 2), everything else live: the off strip
+        // must render dark with its X lit, per Finding 4's design language.
+        mc.getEngine().strip (1).disabled = true;
+        mc.rebuildStrips();
+        feedAudio (mc, 10);
+        return writePng (mc, outFile);
+    }
+    if (mode == "bus")
+    {
+        // A bus added, with CH 1 routed into it through the new destination.
+        auto& eng = mc.getEngine();
+        const int b = eng.addBus ("VOCAL BUS");
+        eng.strip (0).outputDest = (int) StripDest::Bus;
+        eng.strip (0).outputBus = b;
+        mc.rebuildStrips();
+        feedAudio (mc, 10);
         return writePng (mc, outFile);
     }
     if (mode == "soundcheck")

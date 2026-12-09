@@ -17,12 +17,14 @@ public:
     std::function<void()> onBypassToggle;
 
     void refresh (const InsertSlot& slot);
+    void setStripDisabled (bool off) { stripOff = off; repaint(); }
     void paint (juce::Graphics&) override;
     void mouseUp (const juce::MouseEvent&) override;
 
 private:
     SlotState state = SlotState::Empty;
     bool bypassed = false;
+    bool stripOff = false;   // whole-strip X-off: paint in off-state colours
     juce::String title, sub;
     bool showBypassZone() const { return state == SlotState::Loaded; }
 };
@@ -36,12 +38,14 @@ public:
     std::function<void (double)> setDb;
 
     void refresh();
+    void setOffState (bool off);   // X-off strip: dim LCD text + frame, not bright green
     void paint (juce::Graphics&) override;
     void resized() override;
     void mouseUp (const juce::MouseEvent&) override;
 
 private:
     juce::Label label;
+    bool offState = false;
     std::unique_ptr<juce::TextEditor> editor;
     bool editing = false;
     void beginEdit();
@@ -62,10 +66,12 @@ class InterfaceClusterComponent : public juce::Component
 {
 public:
     InterfaceClusterComponent();
+    void setStripDisabled (bool off) { stripOff = off; repaint(); }
     void paint (juce::Graphics&) override;
     void resized() override;
 private:
     juce::Slider gainKnob;   // disabled on purpose: greyed, with padlocks
+    bool stripOff = false;   // whole-strip X-off: plate + notes in off-state colours
 };
 
 // --- one channel strip ---------------------------------------------------------
@@ -81,6 +87,8 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void refreshFromEngine();   // re-sync every control from the strip (after recall)
+    juce::PopupMenu buildSendDestMenu (bool isA);   // public for the bench: enumerates the real send-destination menu (2026-12-09 audit)
+    juce::PopupMenu buildOutputDestMenu();          // public for the bench: enumerates the real strip-output destination menu (Dec 9 pass)
 
 private:
     ConsoleServices& svc;
@@ -91,7 +99,7 @@ private:
     bool isGoldBody() const { return kind == StripKind::Virtual; }
 
     juce::Label nameLabel;
-    juce::TextButton removeBusBtn { "x" };
+    juce::TextButton xBtn { "X" };   // Channel X: disable on fixed strips, remove on bus strips
     juce::Label virtualTag;
     juce::ComboBox inputSelector;
     std::unique_ptr<InterfaceClusterComponent> interfaceCluster;
@@ -124,6 +132,7 @@ private:
     void syncToggleStates();
     void updateFootText();
     void showRouteMenu();
+    void applyDisabledState();   // greys/enables every control from the strip's disabled flag (X button always stays live)
     void showSendDestMenu (bool isA);
     void refreshSendDestLabels();
     juce::String sendDestText (bool isA) const;
@@ -141,6 +150,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     void refreshFromEngine();
+    juce::PopupMenu buildMasterSendDestMenu (bool isA);   // public for the bench: enumerates the real master send-destination menu (2026-12-09 audit)
 
 private:
     ConsoleServices& svc;
