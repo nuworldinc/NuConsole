@@ -68,6 +68,13 @@ public:
     //     of the running executable named "NuConsoleScanner" is used.
     //     Returns number of plug-ins added to the known list.
     int scanDirectory (const juce::File& directory, const juce::File& scannerExe = {});
+    // The standard VST3 folders for this platform (Dec 9 pass, Finding 5:
+    // the live app must scan on startup — run #4 never scanned at all).
+    static juce::Array<juce::File> defaultVst3Folders();
+    // Scans every default folder that exists; returns plug-ins added.
+    int scanDefaultFolders (const juce::File& scannerExe = {});
+    // Persists the known list + blacklist to the data dir (also on shutdown).
+    void saveKnownList();
     const std::vector<BlacklistEntry>& getBlacklist() const noexcept { return blacklist; }
     bool isBlacklisted (const juce::String& fileOrIdentifier) const;
 

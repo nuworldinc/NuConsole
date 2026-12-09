@@ -68,7 +68,7 @@ void PluginHostManager::initialise (const juce::File& dataDirectory)
     }
 }
 
-void PluginHostManager::shutdown()
+void PluginHostManager::saveKnownList()
 {
     if (dataDir == juce::File()) return;
     std::unique_ptr<juce::XmlElement> xml (knownList.createXml());
@@ -76,6 +76,41 @@ void PluginHostManager::shutdown()
     juce::String bl;
     for (auto& e : blacklist) bl += e.fileOrIdentifier + " | " + e.reason + "\n";
     dataDir.getChildFile ("blacklist.txt").replaceWithText (bl);
+}
+
+void PluginHostManager::shutdown()
+{
+    saveKnownList();
+}
+
+juce::Array<juce::File> PluginHostManager::defaultVst3Folders()
+{
+    juce::Array<juce::File> folders;
+   #if JUCE_WINDOWS
+    folders.add (juce::File ("C:\\Program Files\\Common Files\\VST3"));
+    auto localAppData = juce::SystemStats::getEnvironmentVariable ("LOCALAPPDATA", {});
+    if (localAppData.isNotEmpty())
+        folders.add (juce::File (localAppData).getChildFile ("Programs\\Common\\VST3"));
+   #elif JUCE_MAC
+    folders.add (juce::File ("/Library/Audio/Plug-Ins/VST3"));
+    folders.add (juce::File::getSpecialLocation (juce::File::userHomeDirectory)
+                     .getChildFile ("Library/Audio/Plug-Ins/VST3"));
+   #else
+    folders.add (juce::File::getSpecialLocation (juce::File::userHomeDirectory).getChildFile (".vst3"));
+    folders.add (juce::File ("/usr/lib/vst3"));
+    folders.add (juce::File ("/usr/local/lib/vst3"));
+   #endif
+    return folders;
+}
+
+int PluginHostManager::scanDefaultFolders (const juce::File& scannerExe)
+{
+    int added = 0;
+    for (auto& dir : defaultVst3Folders())
+        if (dir.isDirectory())
+            added += scanDirectory (dir, scannerExe);
+    saveKnownList();
+    return added;
 }
 
 bool PluginHostManager::isBlacklisted (const juce::String& id) const
