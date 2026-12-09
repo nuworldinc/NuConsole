@@ -29,6 +29,8 @@ struct StripStateData
     int sendADest = (int) SendDest::Cue, sendBDest = (int) SendDest::Virtual;
     int sendABus = 0, sendBBus = 0;
     int outputBus = -1;
+    int outputDest = (int) StripDest::Master;   // strip output destination (Dec 9 pass); Master default
+    bool disabled = false;                      // Channel X state (Dec 9 pass)
     int inputChannelA = 0, inputChannelB = -1;
     std::array<SlotStateData, ChannelStrip::numInsertSlots> slots;
 };

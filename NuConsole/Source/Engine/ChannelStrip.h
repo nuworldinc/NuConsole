@@ -27,6 +27,46 @@
 // exactly: SEND A -> Cue, SEND B -> Virtual.
 enum class SendDest : int { Cue = 0, Virtual = 1, Bus = 2 };
 
+//==============================================================================
+// Strip OUTPUT destination (Dec 9 bundled pass, Finding 3 + the UA routing
+// study). A strip's main (post-fader, post-pan) output goes to exactly ONE
+// destination, chosen on the strip's gold OUT chooser:
+//
+//   Master    — the stereo master bus (DEFAULT for every strip, including
+//               on reset / fresh state). The MASTER is the road into the
+//               DAW: its output-pair selector feeds Virtual 1/2, so the
+//               normal flow is strip -> master -> your DAW.
+//   Virtual12 — straight onto the Virtual 1/2 device output pair (the same
+//               pair the print path feeds), bypassing the master fader.
+//   Virtual34 — straight onto the Virtual 3/4 pair (the engine's second
+//               DAW-bound pair tap; see ConsoleEngine::getVirtual34Tap).
+//   CueMix    — straight into the cue bus sum. This is the strip's MAIN
+//               output (not a send), so it is POST-fader / post-mute,
+//               unlike the pre-fader cue SENDS (UA model: cue sends are
+//               pre-fader; a main output routed to cue follows the fader).
+//   Bus       — an added bus strip (outputBus holds the index); the bus
+//               then routes onward by its own destination.
+//
+// Anti-feedback rules (isLegalOutputDest below, used by engine AND menus):
+//   - the CUE strip can never route to CueMix (its input IS the cue sum);
+//   - a BUS strip can never route to a bus (itself or another): buses route
+//     onward to Master / Virtual12 / Virtual34 / CueMix only, so no cycle
+//     can ever be constructed;
+//   - CH4 needs no special case: it is an ordinary strip whose source is
+//     device inputs 5/6. Routing CH4 (or any strip) to Virtual12 cannot
+//     loop, because Virtual 1/2 is an OUTPUT pair of the device — nothing
+//     in the engine reads an output pair back. The one real loop risk
+//     (cue -> cue, bus -> bus) is excluded above.
+//==============================================================================
+enum class StripDest : int { Master = 0, Virtual12 = 1, Virtual34 = 2, CueMix = 3, Bus = 4 };
+
+inline bool isLegalOutputDest (StripDest d, bool isCueStrip, bool isBusStrip) noexcept
+{
+    if (isCueStrip && d == StripDest::CueMix) return false;
+    if (isBusStrip && d == StripDest::Bus)    return false;
+    return true;
+}
+
 inline double dbToGain (double db) noexcept
 {
     return db <= -60.0 ? 0.0 : std::pow (10.0, db / 20.0);
@@ -63,7 +103,13 @@ public:
     std::atomic<int>    sendBDest { (int) SendDest::Virtual }; // where SEND B goes
     std::atomic<int>    sendABus  { 0 };      // bus index when sendADest == Bus
     std::atomic<int>    sendBBus  { 0 };      // bus index when sendBDest == Bus
-    std::atomic<int>    outputBus { -1 };     // -1 = master, else added-bus index
+    std::atomic<int>    outputBus { -1 };     // added-bus index when outputDest == Bus
+    std::atomic<int>    outputDest { (int) StripDest::Master }; // StripDest — Master is the default for every strip
+    // Channel X (Dec 9, Finding 4): true = the whole channel is cut off.
+    // A disabled strip contributes nothing to monitor, print (wet or dry),
+    // cue or any send destination, its inserts do not process, and disabled
+    // wins over solo (soloing other strips never revives it).
+    std::atomic<bool>   disabled { false };
     std::atomic<int>    inputChannelA { 0 };  // device/input buffer channel (mono / L)
     std::atomic<int>    inputChannelB { -1 }; // R when stereo, -1 = none
 

@@ -135,6 +135,13 @@ public:
     const juce::AudioBuffer<double>& getPrintWetTap() const { return printWetTap; }
     const juce::AudioBuffer<double>& getPrintDryTap() const { return printDryTap; }
 
+    // Direct strip contributions to the Virtual 3/4 pair (strips whose
+    // output destination is StripDest::Virtual34). Virtual 1/2 direct
+    // contributions are summed straight into processBlock's printOut —
+    // printOut IS the Virtual 1/2 pair. The app layer writes this tap to
+    // device outputs 7/8 when that pair is not carrying something else.
+    const juce::AudioBuffer<double>& getVirtual34Tap() const { return virt34D; }
+
     // FX return bus (SEND B sums land here; returned to master at unity in P1)
     juce::AudioBuffer<double> fxReturn;
 
@@ -149,6 +156,7 @@ private:
     juce::AudioBuffer<double> printWetTap, printDryTap, stripDryTap;
     juce::AudioBuffer<double> fxLateD;    // cue strip's Virtual sends (routed after the mix sum)
     juce::AudioBuffer<double> masterFeedD; // master sends destined for the Virtual pair
+    juce::AudioBuffer<double> virt34D;    // strips routed straight to Virtual 3/4
     std::vector<juce::AudioBuffer<double>> busWork; // per added-bus accumulators
     std::vector<juce::AudioBuffer<double>> sendBusAcc; // per-bus send accumulators
 
@@ -159,6 +167,12 @@ private:
 
     int currentN = 0;
     void sumStrip (juce::AudioBuffer<double>& dest, const ChannelStrip& s, double gain);
+    // Routes one strip's main output (postFader) to Virtual12 / Virtual34 /
+    // CueMix when its destination says so. Master and Bus destinations are
+    // handled by the sum loops (they need mute/solo/bus context); a muted or
+    // disabled strip routes nowhere. CueMix here is POST-fader by design
+    // (it is the strip's main output — see StripDest notes in ChannelStrip.h).
+    void routeStripOutput (const ChannelStrip& s, bool isCueStrip);
     // Routes one send tap of a strip to its chosen destination.
     // allowBusDest is false for bus strips themselves (a bus sending to a
     // bus could cycle); their Bus choice falls back to the send's classic

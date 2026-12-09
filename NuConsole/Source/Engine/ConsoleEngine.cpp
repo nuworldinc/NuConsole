@@ -20,6 +20,12 @@ ConsoleEngine::ConsoleEngine()
     setup (idxMusic,     "MUSIC IN",   false, true,  2,  3, false);
     setup (idxVirtual,   "VIRTUAL 1/2",false, true,  4,  5, false);
     setup (idxDawReturn, "VIRTUAL 3/4",false, true,  6,  7, true);  // DAW return: solo-safe
+    // Sonny's one-way flow (Dec 9, Finding 6c): console -> your DAW, and the
+    // DAW plays back through its own output. So in a FRESH state CH5 (the
+    // DAW return) starts X-off — the strip sits free until he turns it on.
+    // A template/session that explicitly saved CH5 enabled recalls enabled
+    // (ConsoleState only takes this default for fresh/missing state).
+    strips[(size_t) idxDawReturn].disabled = true;
     // CH6 CUE: its "input" is the cue-send sum built inside processBlock.
     setup (idxCue,       "CUE MIX",    false, true,  0,  1, true);   // cue: solo-safe
 }
@@ -35,6 +41,7 @@ void ConsoleEngine::prepare (double sr, int maxBlockSize)
     cueOutD.setSize (2, maxBlockSize);
     fxReturn.setSize (2, maxBlockSize);
     fxLateD.setSize (2, maxBlockSize);
+    virt34D.setSize (2, maxBlockSize);
     masterFeedD.setSize (2, maxBlockSize);
     printWetTap.setSize (2, maxBlockSize);
     printDryTap.setSize (2, maxBlockSize);
@@ -75,9 +82,31 @@ void ConsoleEngine::removeBus (int index)
     buses.erase (buses.begin() + index);
     if (index < (int) busWork.size()) busWork.erase (busWork.begin() + index);
     if (index < (int) sendBusAcc.size()) sendBusAcc.erase (sendBusAcc.begin() + index);
-    for (auto& s : strips)
-        if (s.outputBus.load() == index) s.outputBus = -1;
+    // Anything routed INTO the removed bus falls back cleanly, never
+    // silently lost: a strip whose OUTPUT destination was this bus goes
+    // back to Master (Sonny's default road); a strip SEND aimed at this
+    // bus goes back to that send's classic home (A -> Cue, B -> Virtual);
+    // indices above the removed bus shift down by one.
+    auto fixStrip = [index] (ChannelStrip& s)
+    {
+        if (s.outputDest.load() == (int) StripDest::Bus)
+        {
+            if (s.outputBus.load() == index) { s.outputDest = (int) StripDest::Master; s.outputBus = -1; }
+            else if (s.outputBus.load() > index) s.outputBus = s.outputBus.load() - 1;
+        }
+        else if (s.outputBus.load() == index) s.outputBus = -1;   // legacy field hygiene
         else if (s.outputBus.load() > index) s.outputBus = s.outputBus.load() - 1;
+        for (bool isA : { true, false })
+        {
+            auto& dest = isA ? s.sendADest : s.sendBDest;
+            auto& bus  = isA ? s.sendABus  : s.sendBBus;
+            if (dest.load() != (int) SendDest::Bus) continue;
+            if (bus.load() == index) dest = isA ? (int) SendDest::Cue : (int) SendDest::Virtual;
+            else if (bus.load() > index) bus = bus.load() - 1;
+        }
+    };
+    for (auto& s : strips) fixStrip (s);
+    for (auto& b : buses) fixStrip (*b);
 }
 
 void ConsoleEngine::clearClipMemory()
@@ -137,6 +166,27 @@ void ConsoleEngine::routeSend (const ChannelStrip& s, bool isA, bool allowBusDes
         addTapScaled (isA ? cueSumD : fxReturn, tap, lvl, currentN);
 }
 
+void ConsoleEngine::routeStripOutput (const ChannelStrip& s, bool isCueStrip)
+{
+    if (s.disabled.load() || s.mute.load()) return;   // main output is post-mute
+    const auto dest = (StripDest) s.outputDest.load();
+    if (! isLegalOutputDest (dest, isCueStrip, false)) return;  // cue -> CueMix can never happen
+    // Virtual12: fxLateD is the accumulator that processBlock adds onto
+    // printOut — and printOut IS the Virtual 1/2 pair — so a strip routed
+    // to Virtual12 lands on that pair directly, post-fader/post-pan. It
+    // rides the same late path as every Virtual-bound send, so the master
+    // fader scales the whole pair together, exactly as it already did for
+    // Virtual sends; what the choice bypasses is the master SUM (the strip
+    // is not also in the mix — it goes to the pair instead of through it).
+    if (dest == StripDest::Virtual12)
+        addTapScaled (fxLateD, s.postFader, 1.0, currentN);
+    else if (dest == StripDest::Virtual34)
+        addTapScaled (virt34D, s.postFader, 1.0, currentN);
+    else if (dest == StripDest::CueMix)
+        addTapScaled (cueSumD, s.postFader, 1.0, currentN);
+    // Master / Bus: handled by the sum loops in processBlock.
+}
+
 void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
                                   juce::AudioBuffer<float>& monitorOut,
                                   juce::AudioBuffer<float>& printOut,
@@ -167,11 +217,23 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
     fxReturn.clear();
     fxLateD.clear();
     masterFeedD.clear();
+    virt34D.clear();
+    printWetTap.clear();
+    printDryTap.clear();
     const double masterGain = dbToGain (masterFaderDb.load());
     for (int i = 0; i < numStrips; ++i)
     {
         if (i == idxCue) continue;
         auto& s = strips[(size_t) i];
+        if (s.disabled.load())
+        {
+            // Channel X: the strip is cut off completely — no processing
+            // (its inserts never run, saving CPU), no sends, no output
+            // routing, no print tap, and its meters read silence.
+            s.work.clear(); s.postFader.clear(); s.preFaderSend.clear();
+            s.lastPeakL = 0.0; s.lastPeakR = 0.0;
+            continue;
+        }
         s.process (inputD, stripDryTap, n);
         if (i == printStripIndex)
         {
@@ -191,16 +253,20 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
 
         routeSend (s, true,  true);
         routeSend (s, false, true);
+        routeStripOutput (s, false);
     }
 
-    // --- solo state (precomputed here, per block, no allocation)
+    // --- solo state (precomputed here, per block, no allocation).
+    //     A disabled strip's solo flag does not count: disabled wins over
+    //     solo, and soloing other strips never revives a disabled strip.
     bool anySolo = false;
     for (int i = 0; i < numStrips; ++i)
-        if (i != idxCue && strips[(size_t) i].solo.load()) anySolo = true;
+        if (i != idxCue && ! strips[(size_t) i].disabled.load() && strips[(size_t) i].solo.load()) anySolo = true;
     const auto mode = soloMode.load();
 
     auto monitorAudible = [&] (int i, const ChannelStrip& s) -> bool
     {
+        if (s.disabled.load()) return false;
         if (s.mute.load() && mode == SoloMode::SoloInPlace) return false;
         if (! anySolo) return ! s.mute.load();
         if (s.soloSafe.load()) return true;
@@ -218,7 +284,8 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         {
             if (i == idxCue) continue;
             auto& s = strips[(size_t) i];
-            if (s.outputBus.load() == (int) bi && ! s.mute.load())
+            if (s.outputDest.load() == (int) StripDest::Bus
+                && s.outputBus.load() == (int) bi && ! s.mute.load() && ! s.disabled.load())
                 sumStrip (acc, s, 1.0);
         }
         if (bi < sendBusAcc.size())
@@ -234,6 +301,14 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         // Run the bus strip's inserts/fader over the summed signal: feed acc
         // through the strip by processing a shim whose input is acc itself.
         auto& b = *buses[bi];
+        if (b.disabled.load())
+        {
+            // An X-off bus (only reachable via a state file — the UI's X
+            // removes a bus) swallows what is routed into it, silently.
+            b.work.clear(); b.postFader.clear(); b.preFaderSend.clear();
+            b.lastPeakL = 0.0; b.lastPeakR = 0.0;
+            continue;
+        }
         juce::AudioBuffer<double> shim (acc.getArrayOfWritePointers(), 2, n);
         b.inputChannelA = 0; b.inputChannelB = 1; b.stereo = true;
         // NOTE: process() reads from shim then writes b.work — shim aliases acc,
@@ -241,6 +316,7 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         b.process (shim, stripDryTap, n);
         routeSend (b, true,  false);
         routeSend (b, false, false);
+        routeStripOutput (b, false);   // bus onward: Master is summed below; Virtual/Cue land here; Bus dest is impossible for a bus
     }
 
     // --- MIX sum (the print bus before the master fader): full chain,
@@ -250,12 +326,14 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
     {
         if (i == idxCue) continue;
         auto& s = strips[(size_t) i];
-        if (s.mute.load()) continue;
-        if (s.outputBus.load() < 0)
+        if (s.mute.load() || s.disabled.load()) continue;
+        if (s.outputDest.load() == (int) StripDest::Master)
             sumStrip (busD, s, 1.0);
     }
     for (auto& b : buses)
-        if (! b->mute.load()) sumStrip (busD, *b, 1.0);
+        if (! b->mute.load() && ! b->disabled.load()
+            && b->outputDest.load() == (int) StripDest::Master)
+            sumStrip (busD, *b, 1.0);
     // FX return at unity into the mix (the Virtual destination's return path)
     for (int c = 0; c < 2; ++c)
     {
@@ -290,6 +368,15 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
     //     bus cue sends and master cue sends all land in cueSumD).
     {
         auto& cue = strips[(size_t) idxCue];
+        if (cue.disabled.load())
+        {
+            // Channel X on the cue strip: the whole cue output is cut.
+            cue.work.clear(); cue.postFader.clear(); cue.preFaderSend.clear();
+            cue.lastPeakL = 0.0; cue.lastPeakR = 0.0;
+            cueOutD.clear();
+        }
+        else
+        {
         juce::AudioBuffer<double> shim (cueSumD.getArrayOfWritePointers(), 2, n);
         cue.inputChannelA = 0; cue.inputChannelB = 1;
         cue.process (shim, stripDryTap, n);
@@ -320,6 +407,7 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
             else if (dest != (int) SendDest::Cue)
                 addTapScaled (fxLateD, tap, lvl, n);
         }
+        } // else (cue strip enabled)
     }
 
     // print tap for the print strip = its own post-fader signal (WET)
@@ -331,8 +419,11 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
     // No change: copying both postFader channels as-is preserves that.
     {
         auto& ps = strips[(size_t) printStripIndex];
-        printWetTap.copyFrom (0, 0, ps.postFader, 0, 0, n);
-        printWetTap.copyFrom (1, 0, ps.postFader, 1, 0, n);
+        if (! ps.disabled.load())   // X-off print strip: both taps stay silent (cleared above)
+        {
+            printWetTap.copyFrom (0, 0, ps.postFader, 0, 0, n);
+            printWetTap.copyFrom (1, 0, ps.postFader, 1, 0, n);
+        }
     }
 
     // Master clip memory: count rising edges into clip on the print bus.
@@ -384,7 +475,8 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
     {
         if (i == idxCue) continue;
         auto& s = strips[(size_t) i];
-        if (s.outputBus.load() >= 0) continue; // arrives via its bus below
+        if (s.outputDest.load() == (int) StripDest::Bus) continue; // arrives via its bus below
+        if (s.outputDest.load() != (int) StripDest::Master) continue; // routed away from the master: not in the monitor mix
         if (isPrintOnly (i)) continue;
         if (! monitorAudible (i, s)) continue;
         if (mode == SoloMode::PFL && anySolo && s.solo.load())
@@ -405,8 +497,12 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         auto& b = *buses[bi];
         bool anyMemberSolo = false;
         for (int i = 0; i < numStrips; ++i)
-            if (strips[(size_t) i].outputBus.load() == (int) bi && strips[(size_t) i].solo.load()) anyMemberSolo = true;
-        if (! b.mute.load() && (! anySolo || anyMemberSolo || b.solo.load()))
+            if (strips[(size_t) i].outputDest.load() == (int) StripDest::Bus
+                && strips[(size_t) i].outputBus.load() == (int) bi
+                && ! strips[(size_t) i].disabled.load() && strips[(size_t) i].solo.load()) anyMemberSolo = true;
+        if (! b.mute.load() && ! b.disabled.load()
+            && b.outputDest.load() == (int) StripDest::Master
+            && (! anySolo || anyMemberSolo || b.solo.load()))
             sumStrip (monitorD, b, 1.0);
     }
 
