@@ -487,6 +487,316 @@ int main()
         host2.shutdown();
     }
 
+    // (j) FULL CONTROL SURFACE (Dec 9, Sonny's live test + direction):
+    //     every fader, knob and button on every strip, measured — a
+    //     control that draws but does nothing FAILS here. UI sliders and
+    //     buttons write these exact engine atomics (one-line assignments
+    //     in StripComponents.cpp), so measuring the atomics measures the
+    //     controls.
+    {
+        const int stripInputs[5][2] = { {0,-1}, {1,-1}, {2,3}, {4,5}, {6,7} };
+        // --- faders + mute + SEND A on EVERY strip (0..4)
+        for (int sIdx = 0; sIdx < 5; ++sIdx)
+        {
+            const juce::String tag = "(j) strip " + juce::String (sIdx + 1) + " ";
+            Rig r;
+            auto& s = r.engine.strip (sIdx);
+            r.in.clear();
+            r.fillSine (stripInputs[sIdx][0], 0.6);
+            if (stripInputs[sIdx][1] >= 0) r.fillSine (stripInputs[sIdx][1], 0.6, 0.7);
+
+            s.setFaderDb (-60.0); r.run();
+            check (allZero (r.mon) && allZero (r.prn), tag + "fader at bottom (-60) = silence on monitor and print");
+            s.setFaderDb (0.0); s.mute = true; r.run();
+            check (allZero (r.mon) && allZero (r.prn), tag + "MUTE silences monitor and print");
+            s.mute = false; r.run();
+            check (maxAbs (r.prn, 0) > 0.3, tag + "unmute restores the strip");
+            // SEND A -> Cue (default destination): pre-fader, so it feeds
+            // the cue even with the fader at the bottom.
+            s.setFaderDb (-60.0); s.sendA = 1.0; r.run();
+            check (maxAbs (r.cue, 0) > 0.4, tag + "SEND A feeds the cue mix at its chosen destination (pre-fader)");
+            s.sendA = 0.0;
+            // balance / pan on every strip
+            s.setFaderDb (0.0);
+            const bool stereoStrip = s.stereo.load();
+            r.in.clear();
+            r.fillSine (stripInputs[sIdx][0], 0.6);   // left / mono source only
+            s.pan = 1.0; r.run();
+            if (stereoStrip)
+                check (allZero (r.prn), tag + "BALANCE hard right kills the left-only signal (balance law)");
+            else
+                check (maxAbs (r.prn, 1) > 0.4 && maxAbs (r.prn, 0) == 0.0, tag + "PAN hard right: right carries, left silent");
+            s.pan = -1.0; r.run();
+            check (maxAbs (r.prn, 0) > 0.4 && maxAbs (r.prn, 1) == 0.0, tag + "PAN/BALANCE hard left: left carries, right silent");
+            s.pan = 0.0;
+        }
+
+        // --- fader law extremes + master fader (the fader-noise path)
+        {
+            Rig r;
+            r.in.clear(); r.fillSine (2, 0.5); r.fillSine (3, 0.5, 1.0);
+            auto& music = r.engine.strip (ConsoleEngine::idxMusic);
+            music.setFaderDb (6.0); r.run();
+            check (std::abs (r.prn.getReadPointer (0)[100] - 0.5 * std::pow (10.0, 6.0 / 20.0) * std::sin (100 * 0.05)) < 1e-4,
+                   "(j) strip fader at top (+6 dB) tracks exactly");
+            music.setFaderDb (0.0);
+            r.engine.masterFaderDb = -20.0; r.run();
+            check (std::abs (maxAbs (r.prn, 0) - 0.05) < 0.004, "(j) master fader -20 dB scales the print bus x0.1");
+            r.engine.masterFaderDb = -60.0; r.run();
+            check (allZero (r.mon) && allZero (r.prn), "(j) MASTER fader at bottom = silence on monitor and print");
+            r.engine.masterFaderDb = 0.0;
+        }
+
+        // --- solo modes, measured
+        {
+            Rig r;
+            r.in.clear(); r.fillSine (0, 0.8); r.fillSine (2, 0.6); r.fillSine (3, 0.6, 0.7);
+            auto& vocal = r.engine.strip (ConsoleEngine::idxVocal);
+            const double centre = std::cos (juce::MathConstants<double>::pi * 0.25);
+            vocal.solo = true;   // SIP is the default mode
+            r.run();
+            check (std::abs (r.mon.getReadPointer (0)[100] - 0.8 * centre * std::sin (100 * 0.05)) < 1e-5,
+                   "(j) SOLO in place: monitor hears the soloed strip only, exactly");
+            check (std::abs (r.prn.getReadPointer (0)[100] - (0.8 * centre * std::sin (100 * 0.05) + 0.6 * std::sin (100 * 0.05))) < 1e-5,
+                   "(j) print bus ignores solo (both strips still print)");
+            r.engine.soloMode = SoloMode::AFL;
+            vocal.setFaderDb (-20.0); r.run();
+            check (std::abs (r.mon.getReadPointer (0)[100] - 0.8 * centre * 0.1 * std::sin (100 * 0.05)) < 1e-5,
+                   "(j) AFL: soloed strip heard post-fader (fader -20 tracks in solo)");
+            r.engine.soloMode = SoloMode::PFL;
+            vocal.setFaderDb (-60.0); r.run();
+            check (std::abs (r.mon.getReadPointer (0)[100] - 0.8 * std::sin (100 * 0.05)) < 1e-5,
+                   "(j) PFL: soloed strip heard PRE-fader by design (fader does not gate a PFL listen)");
+            vocal.setFaderDb (0.0); vocal.solo = false;
+            r.engine.soloMode = SoloMode::SoloInPlace;
+            // solo-safe: DAW return stays audible under someone else's solo
+            Rig r2;
+            r2.in.clear(); r2.fillSine (0, 0.8); r2.fillSine (6, 0.5); r2.fillSine (7, 0.5, 0.3);
+            r2.engine.strip (ConsoleEngine::idxVocal).solo = true;
+            r2.run();
+            check (std::abs (r2.mon.getReadPointer (0)[100]
+                             - (0.8 * centre * std::sin (100 * 0.05) + 0.5 * std::sin (100 * 0.05))) < 1e-5,
+                   "(j) solo-safe DAW return remains in the monitor under a solo");
+        }
+
+        // --- front end: TRIM / PHASE / HPF (input strips)
+        {
+            Rig r;
+            r.in.clear(); r.fillSine (0, 0.5);
+            auto& vocal = r.engine.strip (ConsoleEngine::idxVocal);
+            const double centre = std::cos (juce::MathConstants<double>::pi * 0.25);
+            vocal.phaseInvert = true; r.run();
+            check (std::abs (r.prn.getReadPointer (0)[100] - (-0.5 * centre * std::sin (100 * 0.05))) < 1e-5,
+                   "(j) PHASE inverts the strip sample-exactly");
+            vocal.phaseInvert = false;
+            vocal.trimDb = 6.0; r.run();
+            check (std::abs (r.prn.getReadPointer (0)[100] - 0.5 * centre * std::pow (10.0, 6.0 / 20.0) * std::sin (100 * 0.05)) < 1e-4,
+                   "(j) TRIM +6 dB tracks exactly");
+            vocal.trimDb = 0.0;
+            // HPF: a DC (0 Hz) input must die with the filter on, pass with it off
+            Rig rDc;
+            auto& v2 = rDc.engine.strip (ConsoleEngine::idxVocal);
+            for (int b = 0; b < 80; ++b)
+            {
+                rDc.in.clear();
+                auto* d = rDc.in.getWritePointer (0);
+                for (int i = 0; i < BLK; ++i) d[i] = 0.5f;
+                rDc.run();
+            }
+            check (maxAbs (rDc.prn, 0) > 0.3, "(j) HPF off: low-end (DC) passes");
+            v2.hpfEnabled = true;
+            for (int b = 0; b < 80; ++b)
+            {
+                rDc.in.clear();
+                auto* d = rDc.in.getWritePointer (0);
+                for (int i = 0; i < BLK; ++i) d[i] = 0.5f;
+                rDc.run();
+            }
+            check (maxAbs (rDc.prn, 0) < 0.02, "(j) 80 Hz HPF removes the low end (DC dies away)");
+            rDc.in.clear(); rDc.fillSine (0, 0.6); rDc.run();
+            check (maxAbs (rDc.prn, 0) > 0.3, "(j) HPF on: voice-band signal still passes");
+        }
+
+        // --- mono/stereo switch + insert bypass
+        {
+            Rig r;
+            auto& music = r.engine.strip (ConsoleEngine::idxMusic);
+            music.stereo = false;
+            r.in.clear(); r.fillSine (3, 0.7); r.run();
+            check (allZero (r.prn), "(j) MONO switch: the right input is no longer read");
+            r.in.clear(); r.fillSine (2, 0.7); r.run();
+            check (maxAbs (r.prn, 0) > 0.4, "(j) MONO switch: the left input carries the strip");
+            music.stereo = true;
+            auto& slot = music.inserts[0];
+            slot.processor = std::make_unique<GainProcessor> (0.5);
+            slot.state = SlotState::Loaded; slot.pluginName = "TestGain";
+            r.engine.prepare (SR, BLK);
+            r.in.clear(); r.fillSine (2, 0.6); r.run();
+            const double active = r.prn.getReadPointer (0)[100];
+            slot.bypassed = true; r.run();
+            const double bypassed = r.prn.getReadPointer (0)[100];
+            check (std::abs (active - 0.6 * 0.5 * std::sin (100 * 0.05)) < 1e-5
+                   && std::abs (bypassed - 0.6 * std::sin (100 * 0.05)) < 1e-5,
+                   "(j) insert BYPASS toggles the processor in and out (x0.5 vs dry)");
+        }
+
+        // --- SEND B + send DESTINATIONS route for real
+        {
+            Rig r;
+            auto& music = r.engine.strip (ConsoleEngine::idxMusic);
+            r.in.clear(); r.fillSine (2, 0.6); r.fillSine (3, 0.6, 0.7);
+            music.sendB = 0.5; r.run();   // default destination: Virtual
+            check (std::abs (r.prn.getReadPointer (0)[100] - 1.5 * 0.6 * std::sin (100 * 0.05)) < 1e-5,
+                   "(j) SEND B -> Virtual (default) adds its post-fader tap to the print pair (x1.5 total)");
+            music.setFaderDb (-60.0); r.run();
+            check (allZero (r.prn), "(j) SEND B is post-fader: fader at bottom kills the send too");
+            music.setFaderDb (0.0);
+            music.sendBDest = (int) SendDest::Cue; r.run();
+            check (maxAbs (r.cue, 0) > 0.2 && std::abs (r.prn.getReadPointer (0)[100] - 0.6 * std::sin (100 * 0.05)) < 1e-5,
+                   "(j) SEND B re-routed to CUE MIX: cue carries it, print pair no longer does");
+            music.sendB = 0.0; music.sendBDest = (int) SendDest::Virtual;
+            // SEND A -> Virtual: pre-fader tap, survives fader bottom + mute
+            music.setFaderDb (-60.0); music.mute = true; music.sendA = 1.0;
+            music.sendADest = (int) SendDest::Virtual; r.run();
+            check (std::abs (r.prn.getReadPointer (0)[100] - 0.6 * std::sin (100 * 0.05)) < 1e-5 && allZero (r.cue),
+                   "(j) SEND A -> Virtual routes the pre-fader tap to the print pair only");
+            // SEND A -> Bus: lands in the bus, bus fader governs it
+            const int b = r.engine.addBus ("SEND BUS");
+            music.mute = false; music.sendADest = (int) SendDest::Bus; music.sendABus = b; r.run();
+            check (maxAbs (r.prn, 0) > 0.4, "(j) SEND A -> Bus feeds the bus, which feeds the print pair");
+            r.engine.bus (b)->setFaderDb (-60.0); r.run();
+            check (allZero (r.prn), "(j) bus fader at bottom silences send-fed signal");
+            r.engine.bus (b)->setFaderDb (0.0);
+            music.sendA = 0.0; music.sendADest = (int) SendDest::Cue;
+        }
+
+        // --- CUE strip: fader, MUTE (the dead button this pass fixes), sends
+        {
+            Rig r;
+            auto& music = r.engine.strip (ConsoleEngine::idxMusic);
+            auto& cue = r.engine.strip (ConsoleEngine::idxCue);
+            r.in.clear(); r.fillSine (2, 0.6); r.fillSine (3, 0.6, 0.7);
+            music.sendA = 1.0;
+            r.run();
+            check (maxAbs (r.cue, 0) > 0.4, "(j) cue strip passes the cue mix at unity");
+            cue.setFaderDb (-20.0); r.run();
+            check (std::abs (maxAbs (r.cue, 0) - 0.06) < 0.01, "(j) CUE fader tracks (-20 dB = x0.1 on the cue out)");
+            cue.setFaderDb (0.0); cue.mute = true; r.run();
+            check (allZero (r.cue), "(j) CUE MUTE silences the cue output (was a no-op before this pass)");
+            cue.mute = false; r.run();
+            check (maxAbs (r.cue, 0) > 0.4, "(j) CUE unmute restores the cue output");
+            // cue strip's own SEND B -> Virtual: the cue mix lands on the print pair
+            music.setFaderDb (-60.0); music.mute = true;   // direct path dead; send A still feeds the cue sum (pre-mute)
+            cue.sendB = 1.0; cue.sendBDest = (int) SendDest::Virtual; r.run();
+            check (std::abs (r.prn.getReadPointer (0)[100] - 0.6 * std::sin (100 * 0.05)) < 1e-5,
+                   "(j) CUE strip SEND B -> Virtual feeds the print pair");
+        }
+
+        // --- bus strip controls: fader, mute, its own SEND A
+        {
+            Rig r;
+            auto& vocal = r.engine.strip (ConsoleEngine::idxVocal);
+            const int b = r.engine.addBus ("VOX BUS");
+            vocal.outputBus = b;
+            r.in.clear(); r.fillSine (0, 0.7);
+            r.run();
+            check (maxAbs (r.prn, 0) > 0.3, "(j) routed strip reaches print through its bus");
+            r.engine.bus (b)->mute = true; r.run();
+            check (allZero (r.prn), "(j) BUS MUTE silences the bus feed");
+            r.engine.bus (b)->mute = false;
+            r.engine.bus (b)->sendA = 1.0; r.run();   // bus send A -> Cue (default)
+            check (maxAbs (r.cue, 0) > 0.3, "(j) BUS SEND A feeds the cue mix (bus sends were dead before this pass)");
+        }
+
+        // --- master MONO / DIM (monitor only) + clip memory
+        {
+            Rig r;
+            r.in.clear(); r.fillSine (2, 0.6);
+            auto& music = r.engine.strip (ConsoleEngine::idxMusic);
+            r.engine.monitorMono = true; r.run();
+            bool monoOk = true;
+            for (int i = 0; i < BLK; ++i)
+                if (std::abs (r.mon.getReadPointer (0)[i] - r.mon.getReadPointer (1)[i]) > 1e-7
+                    || std::abs (r.mon.getReadPointer (0)[i] - 0.3 * std::sin (i * 0.05)) > 1e-5) monoOk = false;
+            check (monoOk && maxAbs (r.prn, 1) == 0.0, "(j) master MONO folds the monitor to L+R/2, print pair untouched");
+            r.engine.monitorMono = false;
+            r.engine.monitorDim = true; r.run();
+            check (std::abs (maxAbs (r.mon, 0) - 0.06) < 0.01 && std::abs (maxAbs (r.prn, 0) - 0.6) < 0.01,
+                   "(j) master DIM drops the monitor -20 dB, print pair untouched");
+            r.engine.monitorDim = false;
+            // clip memory
+            Rig r2;
+            r2.in.clear(); r2.fillSine (0, 1.5);
+            r2.run();
+            check (r2.engine.strip (ConsoleEngine::idxVocal).clipFlag.load()
+                   && r2.engine.masterClipFlag.load() && r2.engine.masterOverCount.load() >= 1,
+                   "(j) CLIP lights latch on a hot signal (strip + master, with over count)");
+            r2.engine.strip (ConsoleEngine::idxVocal).clearClip();
+            check (! r2.engine.strip (ConsoleEngine::idxVocal).clipFlag.load(), "(j) strip CLIP tap-to-clear works");
+            r2.engine.clearClipMemory();
+            check (! r2.engine.masterClipFlag.load() && r2.engine.masterOverCount.load() == 0,
+                   "(j) master CLIP clear resets flag and count");
+            juce::ignoreUnused (music);
+        }
+
+        // --- send destinations + master sends survive a template round-trip
+        {
+            Rig r;
+            auto& vocal = r.engine.strip (ConsoleEngine::idxVocal);
+            const int b = r.engine.addBus ("DEST BUS");
+            vocal.sendADest = (int) SendDest::Bus; vocal.sendABus = b;
+            vocal.sendBDest = (int) SendDest::Cue;
+            r.engine.masterSendA = 0.4; r.engine.masterSendADest = (int) SendDest::Virtual;
+            r.engine.masterSendB = 0.3; r.engine.masterSendBDest = (int) SendDest::Cue;
+            auto data = ConsoleState::capture (r.engine, "Dest Round Trip",
+                                               [] (int, int) { return juce::String(); });
+            Rig r2;
+            ConsoleState::applyNonPluginState (r2.engine, data);
+            auto& v2 = r2.engine.strip (ConsoleEngine::idxVocal);
+            check (v2.sendADest.load() == (int) SendDest::Bus && v2.sendABus.load() == 0
+                   && v2.sendBDest.load() == (int) SendDest::Cue,
+                   "(j) send destinations round-trip through templates/sessions");
+            check (std::abs (r2.engine.masterSendA.load() - 0.4) < 1e-12
+                   && r2.engine.masterSendADest.load() == (int) SendDest::Virtual
+                   && std::abs (r2.engine.masterSendB.load() - 0.3) < 1e-12
+                   && r2.engine.masterSendBDest.load() == (int) SendDest::Cue,
+                   "(j) master sends + destinations round-trip");
+            juce::ignoreUnused (b);
+        }
+    }
+
+    // (k) MASTER SENDS (Dec 9): A = pre-master-fader tap, B = post-fader.
+    {
+        Rig r;
+        auto& music = r.engine.strip (ConsoleEngine::idxMusic);
+        r.in.clear(); r.fillSine (2, 0.6); r.fillSine (3, 0.6, 0.7);
+        // A -> Cue at unity, master fader at the bottom: cue still hears
+        // the mix (pre-fader tap), print pair is silent (fader bottom).
+        r.engine.masterSendA = 1.0; r.engine.masterSendADest = (int) SendDest::Cue;
+        r.engine.masterFaderDb = -60.0; r.run();
+        check (maxAbs (r.cue, 0) > 0.4 && allZero (r.prn),
+               "(k) MASTER SEND A -> Cue feeds the cue mix pre-master-fader (master bottom still silences print)");
+        // A -> Virtual at 0.5 with the master fader at the bottom: the
+        // print pair carries half the mix from the send alone.
+        r.engine.masterSendADest = (int) SendDest::Virtual; r.engine.masterSendA = 0.5; r.run();
+        check (std::abs (r.prn.getReadPointer (0)[100] - 0.5 * 0.6 * std::sin (100 * 0.05)) < 1e-5 && allZero (r.cue),
+               "(k) MASTER SEND A -> Virtual feeds the print pair pre-master-fader");
+        r.engine.masterSendA = 0.0;
+        // B -> Virtual at unity, master at 0: print pair = direct + send = x2.
+        r.engine.masterSendB = 1.0; r.engine.masterSendBDest = (int) SendDest::Virtual;
+        r.engine.masterFaderDb = 0.0; r.run();
+        check (std::abs (r.prn.getReadPointer (0)[100] - 2.0 * 0.6 * std::sin (100 * 0.05)) < 1e-5,
+               "(k) MASTER SEND B -> Virtual adds its post-fader tap to the print pair (x2 total)");
+        r.engine.masterFaderDb = -60.0; r.run();
+        check (allZero (r.prn), "(k) MASTER SEND B is post-fader: master at bottom kills the send too");
+        // B -> Cue at -20 master: cue carries the mix x0.1.
+        r.engine.masterSendBDest = (int) SendDest::Cue;
+        r.engine.masterFaderDb = -20.0; r.run();
+        check (std::abs (maxAbs (r.cue, 0) - 0.06) < 0.01,
+               "(k) MASTER SEND B -> Cue carries the post-fader mix (-20 dB = x0.1)");
+        juce::ignoreUnused (music);
+    }
+
     std::cout << "\n" << (checks - failures) << "/" << checks << " checks passed"
               << (failures == 0 ? " — ALL PASS\n" : " — FAILURES PRESENT\n");
     return failures == 0 ? 0 : 1;
