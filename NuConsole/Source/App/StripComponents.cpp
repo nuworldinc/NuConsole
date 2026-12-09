@@ -506,22 +506,22 @@ StripComponent::StripComponent (ConsoleServices& services, int id, StripKind k,
     panValueLabel.setJustificationType (juce::Justification::centred);
     addAndMakeVisible (panValueLabel);
 
-    // --- sends
+    // --- sends (each with a destination selector under its knob —
+    //     Dec 9, Sonny: a send must SHOW where it is going)
     setupKnob (sendAKnob, 0.0, 1.0, 0.01);
     sendAKnob.onValueChange = [this] { if (auto* st = strip()) st->sendA = sendAKnob.getValue(); };
     addAndMakeVisible (sendAKnob);
     setupKnob (sendBKnob, 0.0, 1.0, 0.01);
     sendBKnob.onValueChange = [this] { if (auto* st = strip()) st->sendB = sendBKnob.getValue(); };
     addAndMakeVisible (sendBKnob);
-    for (auto* cap : { &sendACaption, &sendBCaption })
+    for (auto* btn : { &sendADestBtn, &sendBDestBtn })
     {
-        cap->setFont (boldFont (9.5f));
-        cap->setColour (juce::Label::textColourId, dimText());
-        cap->setJustificationType (juce::Justification::centred);
-        addAndMakeVisible (*cap);
+        stylePlateButton (*btn, juce::Colour (0xff101014), goldText(), goldText());
+        btn->setTooltip ("Choose where this send goes");
+        addAndMakeVisible (*btn);
     }
-    sendACaption.setText ("SEND A", juce::dontSendNotification);
-    sendBCaption.setText ("SEND B", juce::dontSendNotification);
+    sendADestBtn.onClick = [this] { showSendDestMenu (true); };
+    sendBDestBtn.onClick = [this] { showSendDestMenu (false); };
 
     // --- mute / solo (board-style, by the fader)
     stylePlateButton (muteBtn, juce::Colour (0xff1d1d21), dimText(), creamText());
@@ -613,6 +613,62 @@ void StripComponent::showRouteMenu()
         });
 }
 
+juce::String StripComponent::sendDestText (bool isA) const
+{
+    auto* st = strip(); if (st == nullptr) return {};
+    const juce::String arrow = juce::String::fromUTF8 (" \u2192 ");
+    const juce::String head = (isA ? "A" : "B") + arrow;
+    const int dest = isA ? st->sendADest.load() : st->sendBDest.load();
+    const int busIdx = isA ? st->sendABus.load() : st->sendBBus.load();
+    if (dest == (int) SendDest::Virtual) return head + "VIRTUAL";
+    if (dest == (int) SendDest::Bus)
+    {
+        if (auto* b = svc.engine.bus (busIdx)) return head + b->name.toUpperCase();
+        return head + "BUS " + juce::String (busIdx + 1);
+    }
+    return head + "CUE MIX";
+}
+
+void StripComponent::refreshSendDestLabels()
+{
+    sendADestBtn.setButtonText (sendDestText (true));
+    sendBDestBtn.setButtonText (sendDestText (false));
+}
+
+void StripComponent::showSendDestMenu (bool isA)
+{
+    auto* st = strip(); if (st == nullptr) return;
+    const int curDest = isA ? st->sendADest.load() : st->sendBDest.load();
+    const int curBus  = isA ? st->sendABus.load()  : st->sendBBus.load();
+    // The CUE strip cannot send to the cue mix (its input IS the cue sum —
+    // that would feed back), and a bus strip cannot send to a bus.
+    const bool canCue = kind != StripKind::Cue;
+    const bool canBus = kind != StripKind::Bus && kind != StripKind::Cue;
+    const bool cueCanBus = kind == StripKind::Cue;
+    juce::PopupMenu menu;
+    if (canCue) menu.addItem (1, "CUE MIX", true, curDest == (int) SendDest::Cue);
+    menu.addItem (2, "VIRTUAL 1/2 (TO YOUR DAW)", true, curDest == (int) SendDest::Virtual);
+    if (canBus || cueCanBus)
+        for (int b = 0; b < svc.engine.getNumBuses(); ++b)
+            if (auto* busStrip = svc.engine.bus (b))
+                menu.addItem (100 + b, busStrip->name.toUpperCase(), true,
+                              curDest == (int) SendDest::Bus && curBus == b);
+    auto& target = isA ? sendADestBtn : sendBDestBtn;
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target),
+        [this, isA] (int result)
+        {
+            auto* s2 = strip(); if (s2 == nullptr || result == 0) return;
+            if (result == 1)      { if (isA) s2->sendADest = (int) SendDest::Cue;     else s2->sendBDest = (int) SendDest::Cue; }
+            else if (result == 2) { if (isA) s2->sendADest = (int) SendDest::Virtual; else s2->sendBDest = (int) SendDest::Virtual; }
+            else if (result >= 100)
+            {
+                if (isA) { s2->sendADest = (int) SendDest::Bus; s2->sendABus = result - 100; }
+                else     { s2->sendBDest = (int) SendDest::Bus; s2->sendBBus = result - 100; }
+            }
+            refreshSendDestLabels();
+        });
+}
+
 void StripComponent::refreshFromEngine()
 {
     auto* st = strip(); if (st == nullptr) return;
@@ -621,6 +677,7 @@ void StripComponent::refreshFromEngine()
     panKnob.setValue (st->pan.load(), juce::dontSendNotification);
     sendAKnob.setValue (st->sendA.load(), juce::dontSendNotification);
     sendBKnob.setValue (st->sendB.load(), juce::dontSendNotification);
+    refreshSendDestLabels();
     fader.setValue (st->getFaderDb(), juce::dontSendNotification);
     for (int i = 0; i < ChannelStrip::numInsertSlots; ++i)
         slotButtons[(size_t) i]->refresh (st->inserts[(size_t) i]);
@@ -642,6 +699,7 @@ void StripComponent::timerCallback()
     if (clipBtn.getToggleState() != clipped) clipBtn.setToggleState (clipped, juce::dontSendNotification);
     if ((++slowTick % 5) == 0)   // 6x a second: slot states + print-only flag
     {
+        refreshSendDestLabels();
         for (int i = 0; i < ChannelStrip::numInsertSlots; ++i)
             slotButtons[(size_t) i]->refresh (st->inserts[(size_t) i]);
         if (stripId >= 0 && stripId < ConsoleEngine::numStrips)
@@ -776,12 +834,14 @@ void StripComponent::resized()
     bottom.removeFromBottom (6);
     auto sendRow = bottom.removeFromBottom (58);
     {
-        auto half = sendRow.withSizeKeepingCentre (juce::jmin (W - 6, 150), 58);
+        auto half = sendRow.withSizeKeepingCentre (juce::jmin (W - 6, 168), 58);
         auto a = half.removeFromLeft (half.getWidth() / 2);
-        sendAKnob.setBounds (a.removeFromTop (44).withSizeKeepingCentre (44, 44));
-        sendACaption.setBounds (a);
-        sendBKnob.setBounds (half.removeFromTop (44).withSizeKeepingCentre (44, 44));
-        sendBCaption.setBounds (half);
+        sendAKnob.setBounds (a.removeFromTop (40).withSizeKeepingCentre (40, 40));
+        a.removeFromTop (2);
+        sendADestBtn.setBounds (a.reduced (2, 0));
+        sendBKnob.setBounds (half.removeFromTop (40).withSizeKeepingCentre (40, 40));
+        half.removeFromTop (2);
+        sendBDestBtn.setBounds (half.reduced (2, 0));
     }
     bottom.removeFromBottom (2);
     auto panRow = bottom.removeFromBottom (76);
@@ -846,6 +906,29 @@ MasterComponent::MasterComponent (ConsoleServices& services) : svc (services)
     clipBtn.setColour (juce::TextButton::buttonOnColourId, ledRed());
     clipBtn.onClick = [this] { svc.engine.clearClipMemory(); syncToggleStates(); };
     addAndMakeVisible (clipBtn);
+
+    // --- master sends (Dec 9, Sonny: sends on the master too, with visible
+    //     destinations). A taps the mix pre-master-fader, B post-fader.
+    //     Destinations: CUE MIX or VIRTUAL 1/2 — never a bus (feedback).
+    sendCaption.setText ("MASTER SENDS", juce::dontSendNotification);
+    sendCaption.setFont (boldFont (9.0f));
+    sendCaption.setColour (juce::Label::textColourId, juce::Colour (0xff4a3205));
+    sendCaption.setJustificationType (juce::Justification::centred);
+    addAndMakeVisible (sendCaption);
+    setupKnob (sendAKnob, 0.0, 1.0, 0.01);
+    sendAKnob.onValueChange = [this] { svc.engine.masterSendA = sendAKnob.getValue(); };
+    addAndMakeVisible (sendAKnob);
+    setupKnob (sendBKnob, 0.0, 1.0, 0.01);
+    sendBKnob.onValueChange = [this] { svc.engine.masterSendB = sendBKnob.getValue(); };
+    addAndMakeVisible (sendBKnob);
+    for (auto* btn : { &sendADestBtn, &sendBDestBtn })
+    {
+        stylePlateButton (*btn, juce::Colour (0xff1d1d21), goldText(), goldText());
+        btn->setTooltip ("Choose where this master send goes");
+        addAndMakeVisible (*btn);
+    }
+    sendADestBtn.onClick = [this] { showMasterSendDestMenu (true); };
+    sendBDestBtn.onClick = [this] { showMasterSendDestMenu (false); };
 
     fader.setSliderStyle (juce::Slider::LinearVertical);
     fader.setRange (-60.0, 6.0, 0.1);
@@ -919,9 +1002,42 @@ void MasterComponent::syncToggleStates()
     printChipBtn.setButtonText (printing ? juce::String::fromUTF8 ("PRINTING\u2026 TAP TO STOP") : juce::String::fromUTF8 ("PRINT \u00B7 WET + DRY"));
 }
 
+juce::String MasterComponent::masterSendDestText (bool isA) const
+{
+    const int dest = isA ? svc.engine.masterSendADest.load() : svc.engine.masterSendBDest.load();
+    return (isA ? "A" : "B") + juce::String::fromUTF8 (" \u2192 ")
+         + (dest == (int) SendDest::Virtual ? "VIRTUAL" : "CUE MIX");
+}
+
+void MasterComponent::refreshSendDestLabels()
+{
+    sendADestBtn.setButtonText (masterSendDestText (true));
+    sendBDestBtn.setButtonText (masterSendDestText (false));
+}
+
+void MasterComponent::showMasterSendDestMenu (bool isA)
+{
+    const int cur = isA ? svc.engine.masterSendADest.load() : svc.engine.masterSendBDest.load();
+    juce::PopupMenu menu;
+    menu.addItem (1, "CUE MIX", true, cur == (int) SendDest::Cue);
+    menu.addItem (2, "VIRTUAL 1/2 (TO YOUR DAW)", true, cur == (int) SendDest::Virtual);
+    auto& target = isA ? sendADestBtn : sendBDestBtn;
+    menu.showMenuAsync (juce::PopupMenu::Options().withTargetComponent (target),
+        [this, isA] (int result)
+        {
+            if (result == 1)      { if (isA) svc.engine.masterSendADest = (int) SendDest::Cue;     else svc.engine.masterSendBDest = (int) SendDest::Cue; }
+            else if (result == 2) { if (isA) svc.engine.masterSendADest = (int) SendDest::Virtual; else svc.engine.masterSendBDest = (int) SendDest::Virtual; }
+            else return;
+            refreshSendDestLabels();
+        });
+}
+
 void MasterComponent::refreshFromEngine()
 {
     fader.setValue (svc.engine.masterFaderDb.load(), juce::dontSendNotification);
+    sendAKnob.setValue (svc.engine.masterSendA.load(), juce::dontSendNotification);
+    sendBKnob.setValue (svc.engine.masterSendB.load(), juce::dontSendNotification);
+    refreshSendDestLabels();
     outputSelector.setSelectedId (svc.engine.masterOutputChannelPair.load() + 1, juce::dontSendNotification);
     syncToggleStates();
     readout.refresh();
@@ -1030,6 +1146,19 @@ void MasterComponent::resized()
     }
     area.removeFromTop (4);
     clipBtn.setBounds (area.removeFromTop (21));
+    area.removeFromTop (5);
+    sendCaption.setBounds (area.removeFromTop (11));
+    {
+        auto sends = area.removeFromTop (52);
+        auto a = sends.removeFromLeft (sends.getWidth() / 2 - 2);
+        sends.removeFromLeft (4);
+        sendAKnob.setBounds (a.removeFromTop (36).withSizeKeepingCentre (36, 36));
+        a.removeFromTop (2);
+        sendADestBtn.setBounds (a);
+        sendBKnob.setBounds (sends.removeFromTop (36).withSizeKeepingCentre (36, 36));
+        sends.removeFromTop (2);
+        sendBDestBtn.setBounds (sends);
+    }
     area.removeFromTop (6);
 
     // bottom block
@@ -1047,8 +1176,8 @@ void MasterComponent::resized()
     readout.setBounds (bottom.removeFromBottom (23).withSizeKeepingCentre (84, 23));
 
     // middle: twin meters either side of the master fader
-    auto mid = juce::Rectangle<int> (area.getX(), clipBtn.getBottom() + 22,
-                                     area.getWidth(), readout.getY() - (clipBtn.getBottom() + 22) - 4);
+    auto mid = juce::Rectangle<int> (area.getX(), area.getY() + 16,
+                                     area.getWidth(), readout.getY() - (area.getY() + 16) - 4);
     const int centreX = mid.getCentreX();
     fader.setBounds (juce::Rectangle<int> (centreX - 22, mid.getY(), 44, mid.getHeight()));
     meterAreaL = juce::Rectangle<int> (centreX - 62, mid.getY(), 17, mid.getHeight());

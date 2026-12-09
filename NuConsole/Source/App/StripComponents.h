@@ -108,7 +108,7 @@ private:
     juce::Slider panKnob;
     juce::Label panValueLabel;
     juce::Slider sendAKnob, sendBKnob;
-    juce::Label sendACaption, sendBCaption;
+    juce::TextButton sendADestBtn, sendBDestBtn;   // destination selector under each send knob
 
     juce::TextButton muteBtn { "MUTE" }, soloBtn { "SOLO" };
     juce::Slider fader;
@@ -124,6 +124,9 @@ private:
     void syncToggleStates();
     void updateFootText();
     void showRouteMenu();
+    void showSendDestMenu (bool isA);
+    void refreshSendDestLabels();
+    juce::String sendDestText (bool isA) const;
     float peakToDb (double peak) const { return peak <= 0.000001 ? -60.0f : (float) gainToDb (peak); }
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (StripComponent)
 };
@@ -149,6 +152,9 @@ private:
     juce::Label soloCaption;
     juce::TextButton sipBtn { "SIP" }, aflBtn { "AFL" }, pflBtn { "PFL" };
     juce::TextButton clipBtn;
+    juce::Label sendCaption;
+    juce::Slider sendAKnob, sendBKnob;
+    juce::TextButton sendADestBtn, sendBDestBtn;
     juce::Slider fader;
     FaderReadout readout;
     juce::Label outputCaption;
@@ -163,6 +169,9 @@ private:
 
     void timerCallback() override;
     void syncToggleStates();
+    void showMasterSendDestMenu (bool isA);
+    void refreshSendDestLabels();
+    juce::String masterSendDestText (bool isA) const;
     void drawTakeLog (juce::Graphics&);
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MasterComponent)
 };
