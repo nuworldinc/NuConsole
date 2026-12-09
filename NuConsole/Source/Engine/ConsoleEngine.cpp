@@ -34,14 +34,18 @@ void ConsoleEngine::prepare (double sr, int maxBlockSize)
     cueSumD.setSize (2, maxBlockSize);
     cueOutD.setSize (2, maxBlockSize);
     fxReturn.setSize (2, maxBlockSize);
+    fxLateD.setSize (2, maxBlockSize);
+    masterFeedD.setSize (2, maxBlockSize);
     printWetTap.setSize (2, maxBlockSize);
     printDryTap.setSize (2, maxBlockSize);
     stripDryTap.setSize (2, maxBlockSize);
     for (auto& s : strips) s.prepare (sr, maxBlockSize);
     busWork.assign (buses.size(), {});
+    sendBusAcc.assign (buses.size(), {});
     for (size_t i = 0; i < buses.size(); ++i)
     {
         busWork[i].setSize (2, maxBlockSize);
+        sendBusAcc[i].setSize (2, maxBlockSize);
         buses[i]->prepare (sr, maxBlockSize);
     }
     cpuSmoothed = 0.0; cpuPeak = 0.0;
@@ -58,6 +62,8 @@ int ConsoleEngine::addBus (const juce::String& busName)
         b->prepare (sampleRate, maxBlock);
         busWork.push_back ({});
         busWork.back().setSize (2, maxBlock);
+        sendBusAcc.push_back ({});
+        sendBusAcc.back().setSize (2, maxBlock);
     }
     buses.push_back (std::move (b));
     return (int) buses.size() - 1;
@@ -68,6 +74,7 @@ void ConsoleEngine::removeBus (int index)
     if (index < 0 || index >= (int) buses.size()) return;
     buses.erase (buses.begin() + index);
     if (index < (int) busWork.size()) busWork.erase (busWork.begin() + index);
+    if (index < (int) sendBusAcc.size()) sendBusAcc.erase (sendBusAcc.begin() + index);
     for (auto& s : strips)
         if (s.outputBus.load() == index) s.outputBus = -1;
         else if (s.outputBus.load() > index) s.outputBus = s.outputBus.load() - 1;
@@ -93,6 +100,43 @@ void ConsoleEngine::sumStrip (juce::AudioBuffer<double>& dest, const ChannelStri
     }
 }
 
+namespace
+{
+void addTapScaled (juce::AudioBuffer<double>& dest, const juce::AudioBuffer<double>& tap,
+                   double gain, int n)
+{
+    for (int c = 0; c < 2; ++c)
+    {
+        auto* d = dest.getWritePointer (c);
+        const auto* src = tap.getReadPointer (c);
+        for (int k = 0; k < n; ++k) d[k] += src[k] * gain;
+    }
+}
+} // namespace
+
+void ConsoleEngine::routeSend (const ChannelStrip& s, bool isA, bool allowBusDest)
+{
+    const double lvl = isA ? s.sendA.load() : s.sendB.load();
+    if (lvl <= 0.0) return;
+    // SEND A is pre-mute by design (Duke §4: the cue feed must not vanish
+    // when a strip is muted). SEND B keeps its shipped post-mute behaviour.
+    if (! isA && s.mute.load()) return;
+
+    const int dest   = isA ? s.sendADest.load() : s.sendBDest.load();
+    const int busIdx = isA ? s.sendABus.load()  : s.sendBBus.load();
+    const auto& tap  = isA ? s.preFaderSend : s.postFader;
+
+    if (dest == (int) SendDest::Bus && allowBusDest
+        && busIdx >= 0 && busIdx < (int) sendBusAcc.size())
+        addTapScaled (sendBusAcc[(size_t) busIdx], tap, lvl, currentN);
+    else if (dest == (int) SendDest::Virtual)
+        addTapScaled (fxReturn, tap, lvl, currentN);
+    else if (dest == (int) SendDest::Cue)
+        addTapScaled (cueSumD, tap, lvl, currentN);
+    else // Bus chosen but not routable here: fall back to the classic home
+        addTapScaled (isA ? cueSumD : fxReturn, tap, lvl, currentN);
+}
+
 void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
                                   juce::AudioBuffer<float>& monitorOut,
                                   juce::AudioBuffer<float>& printOut,
@@ -115,8 +159,15 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         for (int i = 0; i < n; ++i) { d[i] = (double) s[i]; pk = juce::jmax (pk, std::abs (d[i])); }
         lastInputPeak[(size_t) c].store (pk);
     }
-    // --- cue send sum: SEND A, pre-fader, pre-mute, solo-independent (Duke §4)
+    // --- strips: process, then route BOTH sends to their chosen
+    //     destinations (Dec 9: sends show and choose where they go).
+    //     SEND A tap is pre-fader / pre-mute / solo-independent (Duke §4);
+    //     SEND B tap is post-fader, post-mute, as shipped.
     cueSumD.clear();
+    fxReturn.clear();
+    fxLateD.clear();
+    masterFeedD.clear();
+    const double masterGain = dbToGain (masterFaderDb.load());
     for (int i = 0; i < numStrips; ++i)
     {
         if (i == idxCue) continue;
@@ -138,33 +189,8 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
             printDryTap.copyFrom (1, 0, stripDryTap, dryCh1, 0, n);
         }
 
-        const double a = s.sendA.load();
-        if (a > 0.0)
-            for (int c = 0; c < 2; ++c)
-            {
-                auto* d = cueSumD.getWritePointer (c);
-                const auto* src = s.preFaderSend.getReadPointer (c);
-                for (int k = 0; k < n; ++k) d[k] += src[k] * a;
-            }
-    }
-
-    // --- CH6 CUE strip processes the cue sum (its input channels read cueSumD)
-    {
-        auto& cue = strips[(size_t) idxCue];
-        // Temporarily run the strip over the cue sum by copying it into a
-        // 2-channel view of inputD channels 0/1 is wrong (they hold CH1/CH2);
-        // instead process manually: swap work input via a dedicated path.
-        // Simplest correct route: copy cueSumD into cue.work via process on a
-        // shim buffer whose ch 0/1 are the cue sum.
-        juce::AudioBuffer<double> shim (cueSumD.getArrayOfWritePointers(), 2, n);
-        cue.inputChannelA = 0; cue.inputChannelB = 1;
-        cue.process (shim, stripDryTap, n);
-        cueOutD.copyFrom (0, 0, cue.postFader, 0, 0, n);
-        cueOutD.copyFrom (1, 0, cue.postFader, 1, 0, n);
-        if (! cue.mute.load())
-        {
-            // cue strip does not feed the master bus; it feeds cueOut only.
-        }
+        routeSend (s, true,  true);
+        routeSend (s, false, true);
     }
 
     // --- solo state (precomputed here, per block, no allocation)
@@ -182,7 +208,8 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         return s.solo.load(); // AFL/PFL: only soloed (+ solo-safe) strips heard
     };
 
-    // --- added buses: sum assigned strips, run bus strip processing
+    // --- added buses: sum assigned strips + any sends routed to this bus,
+    //     run bus strip processing, then route the bus's own sends.
     for (size_t bi = 0; bi < buses.size(); ++bi)
     {
         auto& acc = busWork[bi];
@@ -194,6 +221,16 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
             if (s.outputBus.load() == (int) bi && ! s.mute.load())
                 sumStrip (acc, s, 1.0);
         }
+        if (bi < sendBusAcc.size())
+        {
+            for (int c = 0; c < 2; ++c)
+            {
+                auto* d = acc.getWritePointer (c);
+                const auto* src = sendBusAcc[bi].getReadPointer (c);
+                for (int k = 0; k < n; ++k) d[k] += src[k];
+            }
+            sendBusAcc[bi].clear();
+        }
         // Run the bus strip's inserts/fader over the summed signal: feed acc
         // through the strip by processing a shim whose input is acc itself.
         auto& b = *buses[bi];
@@ -202,12 +239,13 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         // NOTE: process() reads from shim then writes b.work — shim aliases acc,
         // and process copies input into work first, so this is safe.
         b.process (shim, stripDryTap, n);
+        routeSend (b, true,  false);
+        routeSend (b, false, false);
     }
 
-    // --- PRINT bus: full chain, every strip (PRINT-ONLY strips included),
-    //     master fader applied, no mono/dim.
+    // --- MIX sum (the print bus before the master fader): full chain,
+    //     every strip (PRINT-ONLY strips included), no mono/dim.
     busD.clear();
-    fxReturn.clear();
     for (int i = 0; i < numStrips; ++i)
     {
         if (i == idxCue) continue;
@@ -215,18 +253,10 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         if (s.mute.load()) continue;
         if (s.outputBus.load() < 0)
             sumStrip (busD, s, 1.0);
-        const double bSend = s.sendB.load();
-        if (bSend > 0.0)
-            for (int c = 0; c < 2; ++c)
-            {
-                auto* d = fxReturn.getWritePointer (c);
-                const auto* src = s.postFader.getReadPointer (c);
-                for (int k = 0; k < n; ++k) d[k] += src[k] * bSend;
-            }
     }
     for (auto& b : buses)
         if (! b->mute.load()) sumStrip (busD, *b, 1.0);
-    // FX return at unity into the print bus (Phase 1 return path)
+    // FX return at unity into the mix (the Virtual destination's return path)
     for (int c = 0; c < 2; ++c)
     {
         auto* d = busD.getWritePointer (c);
@@ -234,7 +264,64 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         for (int k = 0; k < n; ++k) d[k] += src[k];
     }
 
-    const double masterGain = dbToGain (masterFaderDb.load());
+    // --- MASTER sends: A taps the mix pre-master-fader, B post-fader.
+    //     To Cue: added into the cue sum before the cue strip runs.
+    //     To Virtual: added straight onto the DAW-bound pair at print-out
+    //     time (masterFeedD). Bus is not offered (feedback cycle).
+    {
+        const double aLvl = masterSendA.load(), bLvl = masterSendB.load();
+        if (aLvl > 0.0)
+        {
+            if (masterSendADest.load() == (int) SendDest::Cue)
+                addTapScaled (cueSumD, busD, aLvl, n);
+            else
+                addTapScaled (masterFeedD, busD, aLvl, n);
+        }
+        if (bLvl > 0.0)
+        {
+            if (masterSendBDest.load() == (int) SendDest::Cue)
+                addTapScaled (cueSumD, busD, bLvl * masterGain, n);
+            else
+                addTapScaled (masterFeedD, busD, bLvl * masterGain, n);
+        }
+    }
+
+    // --- CH6 CUE strip processes the final cue sum (strips' cue sends,
+    //     bus cue sends and master cue sends all land in cueSumD).
+    {
+        auto& cue = strips[(size_t) idxCue];
+        juce::AudioBuffer<double> shim (cueSumD.getArrayOfWritePointers(), 2, n);
+        cue.inputChannelA = 0; cue.inputChannelB = 1;
+        cue.process (shim, stripDryTap, n);
+        // FIX (Dec 9 full control test): the cue strip's MUTE used to be a
+        // no-op — cueOut was copied regardless. Mute now silences the cue
+        // output; the cue fader already applied inside process().
+        cueOutD.clear();
+        if (! cue.mute.load())
+        {
+            cueOutD.copyFrom (0, 0, cue.postFader, 0, 0, n);
+            cueOutD.copyFrom (1, 0, cue.postFader, 1, 0, n);
+        }
+        // The cue strip's own sends: Cue destination is guarded OFF (the
+        // cue strip's input IS the cue sum — feeding it back would loop).
+        // Virtual lands in fxLateD, added to the print pair below; Bus
+        // lands in sendBusAcc and is consumed by the buses next block
+        // (one block of delay on that one path, inaudible for a send).
+        for (bool isA : { true, false })
+        {
+            const double lvl = isA ? cue.sendA.load() : cue.sendB.load();
+            if (lvl <= 0.0) continue;
+            if (! isA && cue.mute.load()) continue;
+            const int dest   = isA ? cue.sendADest.load() : cue.sendBDest.load();
+            const int busIdx = isA ? cue.sendABus.load()  : cue.sendBBus.load();
+            const auto& tap  = isA ? cue.preFaderSend : cue.postFader;
+            if (dest == (int) SendDest::Bus && busIdx >= 0 && busIdx < (int) sendBusAcc.size())
+                addTapScaled (sendBusAcc[(size_t) busIdx], tap, lvl, n);
+            else if (dest != (int) SendDest::Cue)
+                addTapScaled (fxLateD, tap, lvl, n);
+        }
+    }
+
     // print tap for the print strip = its own post-fader signal (WET)
     // Checked for the same mono asymmetry as the dry tap (Duke Stage C §3):
     // none exists here — ChannelStrip builds postFader for a mono strip by
@@ -262,12 +349,15 @@ void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
         wasMasterClipped = clipped;
     }
 
-    // printOut = bus * masterGain
+    // printOut = (mix + cue strip's Virtual sends) * masterGain
+    //            + master sends destined for the Virtual pair
     for (int c = 0; c < juce::jmin (2, printOut.getNumChannels()); ++c)
     {
         auto* d = printOut.getWritePointer (c);
         const auto* s = busD.getReadPointer (c);
-        for (int k = 0; k < n; ++k) d[k] = (float) (s[k] * masterGain);
+        const auto* late = fxLateD.getReadPointer (c);
+        const auto* feed = masterFeedD.getReadPointer (c);
+        for (int k = 0; k < n; ++k) d[k] = (float) ((s[k] + late[k]) * masterGain + feed[k]);
     }
 
     // Master meter peaks (Stage B additive: per-channel peak of the print

@@ -60,6 +60,16 @@ public:
 
     // Master
     std::atomic<double> masterFaderDb { 0.0 };
+    // Master sends (Dec 9, Sonny's direction: sends on the master too, with
+    // visible destinations). SEND A taps the mix PRE-master-fader, SEND B
+    // taps it POST-master-fader — the same A/B discipline as the strips.
+    // Destinations: Cue or Virtual only. Bus is deliberately NOT offered on
+    // the master: every bus feeds the master, so master -> bus is a
+    // feedback cycle.
+    std::atomic<double> masterSendA { 0.0 };   // 0..1 linear, pre-master-fader
+    std::atomic<double> masterSendB { 0.0 };   // 0..1 linear, post-master-fader
+    std::atomic<int>    masterSendADest { (int) SendDest::Cue };
+    std::atomic<int>    masterSendBDest { (int) SendDest::Virtual };
     std::atomic<bool>   monitorMono { false };
     std::atomic<bool>   monitorDim  { false };   // -20 dB, monitor path only
     std::atomic<SoloMode> soloMode { SoloMode::SoloInPlace };
@@ -137,7 +147,10 @@ private:
 
     juce::AudioBuffer<double> inputD, busD, monitorD, cueSumD, cueOutD;
     juce::AudioBuffer<double> printWetTap, printDryTap, stripDryTap;
+    juce::AudioBuffer<double> fxLateD;    // cue strip's Virtual sends (routed after the mix sum)
+    juce::AudioBuffer<double> masterFeedD; // master sends destined for the Virtual pair
     std::vector<juce::AudioBuffer<double>> busWork; // per added-bus accumulators
+    std::vector<juce::AudioBuffer<double>> sendBusAcc; // per-bus send accumulators
 
     std::atomic<double> cpuSmoothed { 0.0 }, cpuPeak { 0.0 };
     bool wasMasterClipped = false;
@@ -146,5 +159,10 @@ private:
 
     int currentN = 0;
     void sumStrip (juce::AudioBuffer<double>& dest, const ChannelStrip& s, double gain);
+    // Routes one send tap of a strip to its chosen destination.
+    // allowBusDest is false for bus strips themselves (a bus sending to a
+    // bus could cycle); their Bus choice falls back to the send's classic
+    // home (A -> Cue, B -> Virtual).
+    void routeSend (const ChannelStrip& s, bool isA, bool allowBusDest);
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ConsoleEngine)
 };

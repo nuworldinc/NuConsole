@@ -14,6 +14,8 @@ static StripStateData captureStrip (const ChannelStrip& s,
     d.faderDb = s.getFaderDb(); d.pan = s.pan.load();
     d.mute = s.mute.load(); d.solo = s.solo.load();
     d.sendA = s.sendA.load(); d.sendB = s.sendB.load();
+    d.sendADest = s.sendADest.load(); d.sendBDest = s.sendBDest.load();
+    d.sendABus = s.sendABus.load(); d.sendBBus = s.sendBBus.load();
     d.outputBus = s.outputBus.load();
     d.inputChannelA = s.inputChannelA.load(); d.inputChannelB = s.inputChannelB.load();
     for (int i = 0; i < ChannelStrip::numInsertSlots; ++i)
@@ -41,6 +43,8 @@ static void applyStrip (ChannelStrip& s, const StripStateData& d)
     s.setFaderDb (d.faderDb); s.pan = d.pan;
     s.mute = d.mute; s.solo = d.solo;
     s.sendA = d.sendA; s.sendB = d.sendB;
+    s.sendADest = juce::jlimit (0, 2, d.sendADest); s.sendBDest = juce::jlimit (0, 2, d.sendBDest);
+    s.sendABus = juce::jmax (0, d.sendABus); s.sendBBus = juce::jmax (0, d.sendBBus);
     s.outputBus = d.outputBus;
     s.inputChannelA = d.inputChannelA; s.inputChannelB = d.inputChannelB;
 }
@@ -59,6 +63,10 @@ ConsoleStateData capture (const ConsoleEngine& engine, const juce::String& name,
         if (auto* busStrip = eng.bus (b))
             data.buses.push_back (captureStrip (*busStrip, getPluginBlob, ConsoleEngine::numStrips + b));
     data.masterFaderDb = engine.masterFaderDb.load();
+    data.masterSendA = engine.masterSendA.load();
+    data.masterSendB = engine.masterSendB.load();
+    data.masterSendADest = engine.masterSendADest.load();
+    data.masterSendBDest = engine.masterSendBDest.load();
     data.monitorMono = engine.monitorMono.load();
     data.monitorDim = engine.monitorDim.load();
     data.soloMode = (int) engine.soloMode.load();
@@ -78,6 +86,10 @@ void applyNonPluginState (ConsoleEngine& engine, const ConsoleStateData& data)
             applyStrip (*busStrip, data.buses[b]);
 
     engine.masterFaderDb = data.masterFaderDb;
+    engine.masterSendA = data.masterSendA;
+    engine.masterSendB = data.masterSendB;
+    engine.masterSendADest = juce::jlimit (0, 1, data.masterSendADest);
+    engine.masterSendBDest = juce::jlimit (0, 1, data.masterSendBDest);
     engine.monitorMono = data.monitorMono;
     engine.monitorDim = data.monitorDim;
     engine.soloMode = (SoloMode) juce::jlimit (0, 2, data.soloMode);
@@ -126,6 +138,10 @@ static juce::ValueTree stripToTree (const StripStateData& d, const char* tag)
     t.setProperty ("solo", d.solo, nullptr);
     t.setProperty ("sendA", d.sendA, nullptr);
     t.setProperty ("sendB", d.sendB, nullptr);
+    t.setProperty ("sendADest", d.sendADest, nullptr);
+    t.setProperty ("sendBDest", d.sendBDest, nullptr);
+    t.setProperty ("sendABus", d.sendABus, nullptr);
+    t.setProperty ("sendBBus", d.sendBBus, nullptr);
     t.setProperty ("outputBus", d.outputBus, nullptr);
     t.setProperty ("inA", d.inputChannelA, nullptr);
     t.setProperty ("inB", d.inputChannelB, nullptr);
@@ -147,6 +163,10 @@ static StripStateData stripFromTree (const juce::ValueTree& t)
     d.solo = (bool) t.getProperty ("solo", false);
     d.sendA = (double) t.getProperty ("sendA", 0.0);
     d.sendB = (double) t.getProperty ("sendB", 0.0);
+    d.sendADest = (int) t.getProperty ("sendADest", (int) SendDest::Cue);
+    d.sendBDest = (int) t.getProperty ("sendBDest", (int) SendDest::Virtual);
+    d.sendABus = (int) t.getProperty ("sendABus", 0);
+    d.sendBBus = (int) t.getProperty ("sendBBus", 0);
     d.outputBus = (int) t.getProperty ("outputBus", -1);
     d.inputChannelA = (int) t.getProperty ("inA", 0);
     d.inputChannelB = (int) t.getProperty ("inB", -1);
@@ -163,6 +183,10 @@ juce::ValueTree toValueTree (const ConsoleStateData& data)
     t.setProperty ("formatVersion", 1, nullptr);
     t.setProperty ("name", data.stateName, nullptr);
     t.setProperty ("masterFaderDb", data.masterFaderDb, nullptr);
+    t.setProperty ("masterSendA", data.masterSendA, nullptr);
+    t.setProperty ("masterSendB", data.masterSendB, nullptr);
+    t.setProperty ("masterSendADest", data.masterSendADest, nullptr);
+    t.setProperty ("masterSendBDest", data.masterSendBDest, nullptr);
     t.setProperty ("monitorMono", data.monitorMono, nullptr);
     t.setProperty ("monitorDim", data.monitorDim, nullptr);
     t.setProperty ("soloMode", data.soloMode, nullptr);
@@ -180,6 +204,10 @@ ConsoleStateData fromValueTree (const juce::ValueTree& tree)
     ConsoleStateData data;
     data.stateName = tree.getProperty ("name").toString();
     data.masterFaderDb = (double) tree.getProperty ("masterFaderDb", 0.0);
+    data.masterSendA = (double) tree.getProperty ("masterSendA", 0.0);
+    data.masterSendB = (double) tree.getProperty ("masterSendB", 0.0);
+    data.masterSendADest = (int) tree.getProperty ("masterSendADest", (int) SendDest::Cue);
+    data.masterSendBDest = (int) tree.getProperty ("masterSendBDest", (int) SendDest::Virtual);
     data.monitorMono = (bool) tree.getProperty ("monitorMono", false);
     data.monitorDim = (bool) tree.getProperty ("monitorDim", false);
     data.soloMode = (int) tree.getProperty ("soloMode", 0);

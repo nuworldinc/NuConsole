@@ -26,6 +26,8 @@ struct StripStateData
     double faderDb = 0.0; double pan = 0.0;
     bool mute = false, solo = false;
     double sendA = 0.0, sendB = 0.0;
+    int sendADest = (int) SendDest::Cue, sendBDest = (int) SendDest::Virtual;
+    int sendABus = 0, sendBBus = 0;
     int outputBus = -1;
     int inputChannelA = 0, inputChannelB = -1;
     std::array<SlotStateData, ChannelStrip::numInsertSlots> slots;
@@ -37,6 +39,8 @@ struct ConsoleStateData
     std::array<StripStateData, ConsoleEngine::numStrips> strips;
     std::vector<StripStateData> buses;          // added bus groups
     double masterFaderDb = 0.0;
+    double masterSendA = 0.0, masterSendB = 0.0;
+    int masterSendADest = (int) SendDest::Cue, masterSendBDest = (int) SendDest::Virtual;
     bool monitorMono = false, monitorDim = false;
     int soloMode = 0;                           // SoloMode
     int masterOutputChannelPair = 4;            // default: outputs 5/6

@@ -20,6 +20,13 @@
 // UI calls happen in processBlock; routing is precomputed by the engine.
 //==============================================================================
 
+// Send destinations (Dec 9, Sonny's direction: every send must SHOW and
+// CHOOSE where it goes). Cue = the CH6 cue mix; Virtual = the DAW-bound
+// print/virtual pair (the old fixed SEND B home, via the FX return);
+// Bus = an added bus strip's input. Defaults preserve the shipped routing
+// exactly: SEND A -> Cue, SEND B -> Virtual.
+enum class SendDest : int { Cue = 0, Virtual = 1, Bus = 2 };
+
 inline double dbToGain (double db) noexcept
 {
     return db <= -60.0 ? 0.0 : std::pow (10.0, db / 20.0);
@@ -50,8 +57,12 @@ public:
     std::atomic<bool>   mute    { false };
     std::atomic<bool>   solo    { false };
     std::atomic<bool>   soloSafe { false };
-    std::atomic<double> sendA   { 0.0 };      // 0..1 linear, cue, pre-fader
-    std::atomic<double> sendB   { 0.0 };      // 0..1 linear, FX, post-fader
+    std::atomic<double> sendA   { 0.0 };      // 0..1 linear, pre-fader tap
+    std::atomic<double> sendB   { 0.0 };      // 0..1 linear, post-fader tap
+    std::atomic<int>    sendADest { (int) SendDest::Cue };     // where SEND A goes
+    std::atomic<int>    sendBDest { (int) SendDest::Virtual }; // where SEND B goes
+    std::atomic<int>    sendABus  { 0 };      // bus index when sendADest == Bus
+    std::atomic<int>    sendBBus  { 0 };      // bus index when sendBDest == Bus
     std::atomic<int>    outputBus { -1 };     // -1 = master, else added-bus index
     std::atomic<int>    inputChannelA { 0 };  // device/input buffer channel (mono / L)
     std::atomic<int>    inputChannelB { -1 }; // R when stereo, -1 = none
