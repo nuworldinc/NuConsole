@@ -1,0 +1,9 @@
+# NuConsole checked plug-in list (vetted-list-only at launch).
+# One plug-in per line: Name | Maker
+# Only plug-ins on this list can be loaded. Anything else is refused
+# plainly, never silently. Entries marked PLACEHOLDER are slots reserved
+# for plug-ins the team has loaded and passed on the bench; replace the
+# placeholder lines with the real names as each one passes.
+NuMic | NuWorld Inc
+NuVox | Nu Legacy
+# PLACEHOLDER | Example Audio (replace when a third-party plug-in passes the bench)
