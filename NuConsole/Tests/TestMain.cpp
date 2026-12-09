@@ -20,6 +20,7 @@
 #include "../Source/Hosting/PluginHost.h"
 #include "../Source/Print/PrintEngine.h"
 #include "../Source/App/BoardStyle.h"   // ncreadout helpers (Stage B typed-value path)
+#include "../Source/App/AudioDeviceLogic.h"   // device preference pure logic (Dec 9 pass)
 #include <cmath>
 #include <iostream>
 
@@ -48,6 +49,16 @@ public:
     juce::String getName() const override { return "TestGain"; }
 private:
     double gain;
+};
+
+class CountingProcessor : public IInsertProcessor
+{
+public:
+    void prepare (double, int) override {}
+    void processBlock (juce::AudioBuffer<double>&) override { ++calls; }
+    int getLatencySamples() const override { return 0; }
+    juce::String getName() const override { return "TestCounting"; }
+    int calls = 0;
 };
 
 class LatencyProcessor : public IInsertProcessor
@@ -192,6 +203,36 @@ int main()
         slot.processor = std::make_unique<LatencyProcessor> (100); // 2.08 ms
         r.engine.prepare (SR, BLK);
         check (! r.engine.isPrintOnly (ConsoleEngine::idxVocal), "(h) 2.08 ms insert latency stays live-safe");
+    }
+
+    // (i) MUSIC IN source selection (fix pass 2026-12-09) ------------------------------
+    // The CH 3 input selector writes strip inputChannelA/B; prove the engine
+    // actually follows those fields, so a changed selector changes the source.
+    {
+        Rig r;
+        auto& music = r.engine.strip (ConsoleEngine::idxMusic);
+        // Isolate MUSIC IN on the monitor bus: every other strip muted, so
+        // whatever the monitor carries can only have come through CH 3.
+        // (The print bus hears the whole board — VIRTUAL 1/2 legitimately
+        // carries inputs 5/6 itself — so print cannot isolate CH 3 here.)
+        for (int i = 0; i < ConsoleEngine::numStrips; ++i)
+            if (i != ConsoleEngine::idxMusic) r.engine.strip (i).mute = true;
+        check (music.inputChannelA.load() == 2 && music.inputChannelB.load() == 3,
+               "(i) MUSIC IN defaults to LINE 3/4 (device inputs 3/4)");
+        // Selector picks LINE 5/6: signal lives ONLY on device inputs 5/6.
+        music.inputChannelA = 4; music.inputChannelB = 5;
+        r.in.clear(); r.fillSine (4, 0.7); r.fillSine (5, 0.5, 1.0);
+        r.run();
+        check (maxAbs (r.mon, 0) > 0.5 && maxAbs (r.mon, 1) > 0.3,
+               "(i) after selector change to LINE 5/6, MUSIC IN carries inputs 5/6");
+        // Selector back on LINE 3/4: the same 5/6 signal must NOT appear.
+        music.inputChannelA = 2; music.inputChannelB = 3;
+        r.run();
+        check (allZero (r.mon),
+               "(i) selector on LINE 3/4: inputs 5/6 signal is not heard (source truly switched)");
+        r.in.clear(); r.fillSine (2, 0.7); r.fillSine (3, 0.5, 1.0);
+        r.run();
+        check (maxAbs (r.mon, 0) > 0.5, "(i) selector on LINE 3/4 carries inputs 3/4 again");
     }
 
     // (d) print engine -------------------------------------------------------------------
@@ -426,6 +467,7 @@ int main()
         const int busIdx = eng.addBus ("VOCAL BUS");
         check (busIdx == 0, "(i) UI add-bus creates bus 0");
         eng.bus (busIdx)->setFaderDb (-1.5);
+        eng.strip (ConsoleEngine::idxVocal).outputDest = (int) StripDest::Bus;
         eng.strip (ConsoleEngine::idxVocal).outputBus = busIdx;      // strip routed into the bus
         eng.masterFaderDb = -4.5;                                    // master readout value
         eng.masterOutputChannelPair = 4;
@@ -453,7 +495,8 @@ int main()
         check (r2.engine.getNumBuses() == 1 && r2.engine.bus (0) != nullptr
                && r2.engine.bus (0)->name == "VOCAL BUS"
                && std::abs (r2.engine.bus (0)->getFaderDb() - (-1.5)) < 1e-12
-               && r2.engine.strip (ConsoleEngine::idxVocal).outputBus.load() == 0,
+               && r2.engine.strip (ConsoleEngine::idxVocal).outputBus.load() == 0
+               && r2.engine.strip (ConsoleEngine::idxVocal).outputDest.load() == (int) StripDest::Bus,
                "(i) added bus, its readout value and strip routing round-trip");
         check (std::abs (r2.engine.masterFaderDb.load() - (-4.5)) < 1e-12,
                "(i) master fader readout value round-trips exactly (-4.5 dB)");
@@ -501,6 +544,7 @@ int main()
             const juce::String tag = "(j) strip " + juce::String (sIdx + 1) + " ";
             Rig r;
             auto& s = r.engine.strip (sIdx);
+            s.disabled = false;   // CH5 starts X-off by design (Dec 9); this sweep tests live strips
             r.in.clear();
             r.fillSine (stripInputs[sIdx][0], 0.6);
             if (stripInputs[sIdx][1] >= 0) r.fillSine (stripInputs[sIdx][1], 0.6, 0.7);
@@ -573,6 +617,7 @@ int main()
             Rig r2;
             r2.in.clear(); r2.fillSine (0, 0.8); r2.fillSine (6, 0.5); r2.fillSine (7, 0.5, 0.3);
             r2.engine.strip (ConsoleEngine::idxVocal).solo = true;
+            r2.engine.strip (ConsoleEngine::idxDawReturn).disabled = false;   // CH5 starts X-off; this check needs it live
             r2.run();
             check (std::abs (r2.mon.getReadPointer (0)[100]
                              - (0.8 * centre * std::sin (100 * 0.05) + 0.5 * std::sin (100 * 0.05))) < 1e-5,
@@ -697,7 +742,7 @@ int main()
             Rig r;
             auto& vocal = r.engine.strip (ConsoleEngine::idxVocal);
             const int b = r.engine.addBus ("VOX BUS");
-            vocal.outputBus = b;
+            vocal.outputDest = (int) StripDest::Bus; vocal.outputBus = b;
             r.in.clear(); r.fillSine (0, 0.7);
             r.run();
             check (maxAbs (r.prn, 0) > 0.3, "(j) routed strip reaches print through its bus");
@@ -795,6 +840,189 @@ int main()
         check (std::abs (maxAbs (r.cue, 0) - 0.06) < 0.01,
                "(k) MASTER SEND B -> Cue carries the post-fader mix (-20 dB = x0.1)");
         juce::ignoreUnused (music);
+    }
+
+    // (l) DEC 9 BUNDLED PASS: strip output destinations, Channel X, bus
+    //     removal fallback, new state fields + old-file defaults, and the
+    //     audio-device preference logic.
+    {
+        auto maxTap = [] (const juce::AudioBuffer<double>& b)
+        {
+            double m = 0;
+            for (int c = 0; c < b.getNumChannels(); ++c)
+            {
+                const auto* d = b.getReadPointer (c);
+                for (int i = 0; i < b.getNumSamples(); ++i) m = juce::jmax (m, std::abs (d[i]));
+            }
+            return m;
+        };
+
+        // --- defaults: every strip to Master; CH5 X-off fresh, others live
+        {
+            Rig r;
+            bool allMaster = true;
+            for (int i = 0; i < ConsoleEngine::numStrips; ++i)
+                allMaster = allMaster && r.engine.strip (i).outputDest.load() == (int) StripDest::Master;
+            check (allMaster, "(l) fresh state: every strip's output destination defaults to MASTER");
+            check (r.engine.strip (ConsoleEngine::idxDawReturn).disabled.load(),
+                   "(l) fresh state: CH5 (DAW return) starts X-off — Sonny's one-way flow");
+            bool othersLive = true;
+            for (int i = 0; i < ConsoleEngine::numStrips; ++i)
+                if (i != ConsoleEngine::idxDawReturn) othersLive = othersLive && ! r.engine.strip (i).disabled.load();
+            check (othersLive, "(l) fresh state: every other strip starts live");
+        }
+
+        // --- destination routing, measured on the real pairs
+        {
+            Rig r;
+            auto& music = r.engine.strip (ConsoleEngine::idxMusic);
+            r.in.clear(); r.fillSine (2, 0.6); r.fillSine (3, 0.6, 0.7);
+            r.run();
+            check (maxAbs (r.mon, 0) > 0.4 && maxAbs (r.prn, 0) > 0.4,
+                   "(l) dest MASTER (default): strip is in the monitor mix and the print pair (via master)");
+            music.outputDest = (int) StripDest::Virtual12; r.run();
+            check (maxAbs (r.prn, 0) > 0.4 && allZero (r.mon),
+                   "(l) dest VIRTUAL 1/2: strip lands on the Virtual 1/2 pair directly, out of the monitor mix");
+            music.outputDest = (int) StripDest::Virtual34; r.run();
+            check (maxTap (r.engine.getVirtual34Tap()) > 0.4 && allZero (r.prn) && allZero (r.mon),
+                   "(l) dest VIRTUAL 3/4: strip lands on the Virtual 3/4 tap only");
+            music.outputDest = (int) StripDest::CueMix; r.run();
+            check (maxAbs (r.cue, 0) > 0.4 && allZero (r.prn) && allZero (r.mon),
+                   "(l) dest CUE MIX: strip's main output feeds the cue sum (post-fader, through the cue strip)");
+            music.setFaderDb (-60.0); r.run();
+            check (allZero (r.cue), "(l) dest CUE MIX is post-fader: fader at bottom silences it (unlike pre-fader cue sends)");
+            music.setFaderDb (0.0);
+            // strip -> bus -> master, then bus re-routed onward to Virtual
+            const int b = r.engine.addBus ("DEST BUS");
+            music.outputDest = (int) StripDest::Bus; music.outputBus = b; r.run();
+            check (maxAbs (r.prn, 0) > 0.4, "(l) dest BUS: strip reaches the print pair through its bus (bus -> master)");
+            r.engine.bus (b)->outputDest = (int) StripDest::Virtual12; r.run();
+            check (maxAbs (r.prn, 0) > 0.4 && allZero (r.mon),
+                   "(l) bus onward to VIRTUAL 1/2: bus output leaves the master sum for the pair");
+            r.engine.bus (b)->outputDest = (int) StripDest::Master;
+            // bus removal fallback
+            r.engine.removeBus (b);
+            check (music.outputDest.load() == (int) StripDest::Master && music.outputBus.load() == -1,
+                   "(l) removing a bus drops its routed strips back to MASTER cleanly");
+            r.run();
+            check (maxAbs (r.prn, 0) > 0.4, "(l) after bus removal the strip is heard again via master (no silent loss)");
+        }
+
+        // --- anti-loop legality table
+        check (! isLegalOutputDest (StripDest::CueMix, true, false)
+               && isLegalOutputDest (StripDest::Virtual12, true, false)
+               && isLegalOutputDest (StripDest::Bus, true, false),
+               "(l) anti-loop: the CUE strip can never route to CUE MIX, but may use Virtual / a bus");
+        check (! isLegalOutputDest (StripDest::Bus, false, true)
+               && isLegalOutputDest (StripDest::Master, false, true)
+               && isLegalOutputDest (StripDest::CueMix, false, true),
+               "(l) anti-loop: a BUS strip can never route to a bus; Master / Virtual / Cue stay legal");
+        check (isLegalOutputDest (StripDest::CueMix, false, false)
+               && isLegalOutputDest (StripDest::Bus, false, false),
+               "(l) ordinary strips may use every destination");
+
+        // --- Channel X
+        {
+            Rig r;
+            auto& vocal = r.engine.strip (ConsoleEngine::idxVocal);
+            auto* counter = new CountingProcessor();
+            vocal.inserts[0].processor.reset (counter);
+            vocal.inserts[0].state = SlotState::Loaded; vocal.inserts[0].pluginName = "TestCounting";
+            vocal.setFaderDb (-3.2);
+            vocal.sendA = 1.0;   // cue send up
+            r.engine.setPrintStripIndex (ConsoleEngine::idxVocal);
+            r.engine.prepare (SR, BLK);
+            vocal.disabled = true;
+            r.in.clear(); r.fillSine (0, 0.8);
+            r.run();
+            check (allZero (r.mon) && allZero (r.prn) && allZero (r.cue),
+                   "(l) X-off strip is silent on monitor, print pair and cue (sends included)");
+            check (maxTap (r.engine.getPrintWetTap()) == 0.0 && maxTap (r.engine.getPrintDryTap()) == 0.0,
+                   "(l) X-off print strip: WET and DRY print taps are both silent");
+            check (counter->calls == 0, "(l) X-off strip's inserts do not process (no CPU burned)");
+            // disabled wins over solo: solo the disabled strip — it must
+            // stay silent, and (its solo not counting) nothing else changes.
+            vocal.solo = true; r.run();
+            check (allZero (r.mon), "(l) disabled wins over solo: soloing an X-off strip revives nothing");
+            vocal.solo = false;
+            vocal.disabled = false;
+            r.run();
+            check (maxAbs (r.prn, 0) > 0.3 && counter->calls > 0,
+                   "(l) X back on: the strip returns, inserts process again");
+            check (std::abs (vocal.getFaderDb() - (-3.2)) < 1e-12,
+                   "(l) X restore is exact: fader value untouched by the off/on cycle");
+        }
+
+        // --- state round-trip of the new fields + old-file defaults
+        {
+            Rig r;
+            auto& eng = r.engine;
+            eng.strip (ConsoleEngine::idxVocal).outputDest = (int) StripDest::Virtual34;
+            eng.strip (ConsoleEngine::idxMusic).disabled = true;
+            eng.strip (ConsoleEngine::idxDawReturn).disabled = false;   // explicitly enabled CH5 must recall enabled
+            const int b = eng.addBus ("STATE BUS");
+            eng.bus (b)->outputDest = (int) StripDest::Virtual12;
+            eng.strip (ConsoleEngine::idxInstrument).outputDest = (int) StripDest::Bus;
+            eng.strip (ConsoleEngine::idxInstrument).outputBus = b;
+            auto data = ConsoleState::capture (eng, "New Fields", [] (int, int) { return juce::String(); });
+            auto file = juce::File::getCurrentWorkingDirectory().getChildFile ("nctest-newfields.xml");
+            check (ConsoleState::saveToFile (data, file), "(l) state with new fields saves");
+            ConsoleStateData loaded;
+            check (ConsoleState::loadFromFile (loaded, file), "(l) state with new fields loads");
+            file.deleteFile();
+            Rig r2;
+            ConsoleState::applyNonPluginState (r2.engine, loaded);
+            check (r2.engine.strip (ConsoleEngine::idxVocal).outputDest.load() == (int) StripDest::Virtual34,
+                   "(l) output destination round-trips (strip -> Virtual 3/4)");
+            check (r2.engine.strip (ConsoleEngine::idxMusic).disabled.load()
+                   && ! r2.engine.strip (ConsoleEngine::idxDawReturn).disabled.load(),
+                   "(l) disabled flags round-trip, including an explicitly ENABLED CH5");
+            check (r2.engine.getNumBuses() == 1
+                   && r2.engine.bus (0)->outputDest.load() == (int) StripDest::Virtual12
+                   && r2.engine.strip (ConsoleEngine::idxInstrument).outputDest.load() == (int) StripDest::Bus
+                   && r2.engine.strip (ConsoleEngine::idxInstrument).outputBus.load() == 0,
+                   "(l) bus destination + strip->bus routing round-trip");
+
+            // Old file shape: strip the new properties out of the saved
+            // tree and confirm the documented defaults land.
+            auto tree = ConsoleState::toValueTree (data);
+            for (auto child : tree)
+                if (child.hasType ("STRIP") || child.hasType ("BUS"))
+                {
+                    child.removeProperty ("outputDest", nullptr);
+                    child.removeProperty ("disabled", nullptr);
+                }
+            // ...and one strip keeps a legacy bus routing (outputBus only)
+            auto legacy = ConsoleState::fromValueTree (tree);
+            check (legacy.strips[(size_t) ConsoleEngine::idxDawReturn].disabled
+                   && ! legacy.strips[(size_t) ConsoleEngine::idxVocal].disabled,
+                   "(l) old file (no disabled field): CH5 defaults X-off per Sonny's direction, other strips live");
+            check (legacy.strips[(size_t) ConsoleEngine::idxInstrument].outputDest == (int) StripDest::Bus
+                   && legacy.strips[(size_t) ConsoleEngine::idxVocal].outputDest == (int) StripDest::Master,
+                   "(l) old file (no outputDest field): a legacy outputBus routing is honoured as BUS, others default MASTER");
+        }
+
+        // --- audio-device preference pure logic (Finding 2)
+        {
+            using namespace AudioDeviceLogic;
+            check (isBuiltInDevice ("Speakers (Realtek(R) Audio)") && isBuiltInDevice ("Built-in Output")
+                   && ! isBuiltInDevice ("Apollo Twin USB") && ! isBuiltInDevice ("USB Audio CODEC"),
+                   "(l) built-in detection: Realtek/built-in flagged, external interfaces not");
+            check (pickPreferredDevice ({ "Speakers (Realtek(R) Audio)", "Apollo Twin USB" },
+                                        "Speakers (Realtek(R) Audio)") == "Apollo Twin USB",
+                   "(l) auto-detect: external interface wins over a stale saved laptop device");
+            check (pickPreferredDevice ({ "Built-in Output", "USB Audio CODEC" }, "") == "USB Audio CODEC",
+                   "(l) auto-detect: external wins with no saved choice");
+            check (pickPreferredDevice ({ "Built-in Output", "Interface A", "Interface B" }, "Interface B") == "Interface B",
+                   "(l) override: a saved external choice beats other externals");
+            check (pickPreferredDevice ({ "Built-in Output" }, "Built-in Output") == "Built-in Output",
+                   "(l) no external present: the saved choice is respected");
+            check (pickPreferredDevice ({}, "anything").isEmpty(),
+                   "(l) empty device list picks nothing");
+            int n = 0; const int* sizes = bufferSizeChoices (n);
+            check (n == 7 && sizes[0] == 32 && sizes[6] == 1024,
+                   "(l) buffer choices offered: 32 .. 1024 samples");
+        }
     }
 
     std::cout << "\n" << (checks - failures) << "/" << checks << " checks passed"
