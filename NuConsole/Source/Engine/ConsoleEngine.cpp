@@ -1,0 +1,354 @@
+#include "ConsoleEngine.h"
+#include "../Print/PrintEngine.h"
+
+ConsoleEngine::ConsoleEngine()
+{
+    auto setup = [this] (int i, const char* name, bool frontEnd, bool stereoStrip,
+                         int chA, int chB, bool soloSafeFlag)
+    {
+        auto& s = strips[(size_t) i];
+        s.defaultName = name;
+        s.name = name;
+        s.hasFrontEnd = frontEnd;
+        s.stereo = stereoStrip;
+        s.inputChannelA = chA;
+        s.inputChannelB = chB;
+        s.soloSafe = soloSafeFlag;
+    };
+    setup (idxVocal,     "VOCAL",      true,  false, 0, -1, false);
+    setup (idxInstrument,"INSTRUMENT", true,  false, 1, -1, false);
+    setup (idxMusic,     "MUSIC IN",   false, true,  2,  3, false);
+    setup (idxVirtual,   "VIRTUAL 1/2",false, true,  4,  5, false);
+    setup (idxDawReturn, "VIRTUAL 3/4",false, true,  6,  7, true);  // DAW return: solo-safe
+    // CH6 CUE: its "input" is the cue-send sum built inside processBlock.
+    setup (idxCue,       "CUE MIX",    false, true,  0,  1, true);   // cue: solo-safe
+}
+
+void ConsoleEngine::prepare (double sr, int maxBlockSize)
+{
+    sampleRate = sr;
+    maxBlock = maxBlockSize;
+    inputD.setSize (8, maxBlockSize);
+    busD.setSize (2, maxBlockSize);
+    monitorD.setSize (2, maxBlockSize);
+    cueSumD.setSize (2, maxBlockSize);
+    cueOutD.setSize (2, maxBlockSize);
+    fxReturn.setSize (2, maxBlockSize);
+    printWetTap.setSize (2, maxBlockSize);
+    printDryTap.setSize (2, maxBlockSize);
+    stripDryTap.setSize (2, maxBlockSize);
+    for (auto& s : strips) s.prepare (sr, maxBlockSize);
+    busWork.assign (buses.size(), {});
+    for (size_t i = 0; i < buses.size(); ++i)
+    {
+        busWork[i].setSize (2, maxBlockSize);
+        buses[i]->prepare (sr, maxBlockSize);
+    }
+    cpuSmoothed = 0.0; cpuPeak = 0.0;
+}
+
+int ConsoleEngine::addBus (const juce::String& busName)
+{
+    if ((int) buses.size() >= 4) return -1;
+    auto b = std::make_unique<ChannelStrip>();
+    b->defaultName = busName; b->name = busName;
+    b->hasFrontEnd = false; b->stereo = true;
+    if (sampleRate > 0 && maxBlock > 0)
+    {
+        b->prepare (sampleRate, maxBlock);
+        busWork.push_back ({});
+        busWork.back().setSize (2, maxBlock);
+    }
+    buses.push_back (std::move (b));
+    return (int) buses.size() - 1;
+}
+
+void ConsoleEngine::removeBus (int index)
+{
+    if (index < 0 || index >= (int) buses.size()) return;
+    buses.erase (buses.begin() + index);
+    if (index < (int) busWork.size()) busWork.erase (busWork.begin() + index);
+    for (auto& s : strips)
+        if (s.outputBus.load() == index) s.outputBus = -1;
+        else if (s.outputBus.load() > index) s.outputBus = s.outputBus.load() - 1;
+}
+
+void ConsoleEngine::clearClipMemory()
+{
+    for (auto& s : strips) s.clearClip();
+    for (auto& b : buses) b->clearClip();
+    masterClipFlag = false;
+    masterOverCount = 0;
+    wasMasterClipped = false;
+}
+
+void ConsoleEngine::sumStrip (juce::AudioBuffer<double>& dest, const ChannelStrip& s, double gain)
+{
+    const int n = currentN;
+    for (int c = 0; c < 2; ++c)
+    {
+        auto* d = dest.getWritePointer (c);
+        const auto* src = s.postFader.getReadPointer (c);
+        for (int i = 0; i < n; ++i) d[i] += src[i] * gain;
+    }
+}
+
+void ConsoleEngine::processBlock (const juce::AudioBuffer<float>& input,
+                                  juce::AudioBuffer<float>& monitorOut,
+                                  juce::AudioBuffer<float>& printOut,
+                                  juce::AudioBuffer<float>& cueOut)
+{
+    const auto t0 = juce::Time::getHighResolutionTicks();
+    juce::ScopedNoDenormals noDenormals;
+    const int n = juce::jmin (input.getNumSamples(), maxBlock);
+    if (n <= 0) return;
+    currentN = n;
+
+    // float in -> double path
+    inputD.clear();
+    const int inCh = juce::jmin (input.getNumChannels(), 8);
+    for (int c = 0; c < inCh; ++c)
+    {
+        auto* d = inputD.getWritePointer (c);
+        const auto* s = input.getReadPointer (c);
+        double pk = 0.0;
+        for (int i = 0; i < n; ++i) { d[i] = (double) s[i]; pk = juce::jmax (pk, std::abs (d[i])); }
+        lastInputPeak[(size_t) c].store (pk);
+    }
+    // --- cue send sum: SEND A, pre-fader, pre-mute, solo-independent (Duke §4)
+    cueSumD.clear();
+    for (int i = 0; i < numStrips; ++i)
+    {
+        if (i == idxCue) continue;
+        auto& s = strips[(size_t) i];
+        s.process (inputD, stripDryTap, n);
+        if (i == printStripIndex)
+        {
+            // Mono print strip (e.g. CH1 VOCAL): ChannelStrip writes only
+            // channel 0 of the dry tap for a mono strip, so channel 1 there
+            // is silence. Mirror channel 0 to both print-tap channels so the
+            // DRY safety file carries the mono dry signal on L+R, matching
+            // the WET file's stereo-carried treatment (Duke Stage C §3).
+            // Stereo strips are unchanged, bit-for-bit: channel 1 is copied
+            // from channel 1 exactly as before.
+            const int dryCh1 = s.stereo.load()
+                                   ? juce::jmin (1, stripDryTap.getNumChannels() - 1)
+                                   : 0;
+            printDryTap.copyFrom (0, 0, stripDryTap, 0, 0, n);
+            printDryTap.copyFrom (1, 0, stripDryTap, dryCh1, 0, n);
+        }
+
+        const double a = s.sendA.load();
+        if (a > 0.0)
+            for (int c = 0; c < 2; ++c)
+            {
+                auto* d = cueSumD.getWritePointer (c);
+                const auto* src = s.preFaderSend.getReadPointer (c);
+                for (int k = 0; k < n; ++k) d[k] += src[k] * a;
+            }
+    }
+
+    // --- CH6 CUE strip processes the cue sum (its input channels read cueSumD)
+    {
+        auto& cue = strips[(size_t) idxCue];
+        // Temporarily run the strip over the cue sum by copying it into a
+        // 2-channel view of inputD channels 0/1 is wrong (they hold CH1/CH2);
+        // instead process manually: swap work input via a dedicated path.
+        // Simplest correct route: copy cueSumD into cue.work via process on a
+        // shim buffer whose ch 0/1 are the cue sum.
+        juce::AudioBuffer<double> shim (cueSumD.getArrayOfWritePointers(), 2, n);
+        cue.inputChannelA = 0; cue.inputChannelB = 1;
+        cue.process (shim, stripDryTap, n);
+        cueOutD.copyFrom (0, 0, cue.postFader, 0, 0, n);
+        cueOutD.copyFrom (1, 0, cue.postFader, 1, 0, n);
+        if (! cue.mute.load())
+        {
+            // cue strip does not feed the master bus; it feeds cueOut only.
+        }
+    }
+
+    // --- solo state (precomputed here, per block, no allocation)
+    bool anySolo = false;
+    for (int i = 0; i < numStrips; ++i)
+        if (i != idxCue && strips[(size_t) i].solo.load()) anySolo = true;
+    const auto mode = soloMode.load();
+
+    auto monitorAudible = [&] (int i, const ChannelStrip& s) -> bool
+    {
+        if (s.mute.load() && mode == SoloMode::SoloInPlace) return false;
+        if (! anySolo) return ! s.mute.load();
+        if (s.soloSafe.load()) return true;
+        if (mode == SoloMode::SoloInPlace) return s.solo.load();
+        return s.solo.load(); // AFL/PFL: only soloed (+ solo-safe) strips heard
+    };
+
+    // --- added buses: sum assigned strips, run bus strip processing
+    for (size_t bi = 0; bi < buses.size(); ++bi)
+    {
+        auto& acc = busWork[bi];
+        acc.clear();
+        for (int i = 0; i < numStrips; ++i)
+        {
+            if (i == idxCue) continue;
+            auto& s = strips[(size_t) i];
+            if (s.outputBus.load() == (int) bi && ! s.mute.load())
+                sumStrip (acc, s, 1.0);
+        }
+        // Run the bus strip's inserts/fader over the summed signal: feed acc
+        // through the strip by processing a shim whose input is acc itself.
+        auto& b = *buses[bi];
+        juce::AudioBuffer<double> shim (acc.getArrayOfWritePointers(), 2, n);
+        b.inputChannelA = 0; b.inputChannelB = 1; b.stereo = true;
+        // NOTE: process() reads from shim then writes b.work — shim aliases acc,
+        // and process copies input into work first, so this is safe.
+        b.process (shim, stripDryTap, n);
+    }
+
+    // --- PRINT bus: full chain, every strip (PRINT-ONLY strips included),
+    //     master fader applied, no mono/dim.
+    busD.clear();
+    fxReturn.clear();
+    for (int i = 0; i < numStrips; ++i)
+    {
+        if (i == idxCue) continue;
+        auto& s = strips[(size_t) i];
+        if (s.mute.load()) continue;
+        if (s.outputBus.load() < 0)
+            sumStrip (busD, s, 1.0);
+        const double bSend = s.sendB.load();
+        if (bSend > 0.0)
+            for (int c = 0; c < 2; ++c)
+            {
+                auto* d = fxReturn.getWritePointer (c);
+                const auto* src = s.postFader.getReadPointer (c);
+                for (int k = 0; k < n; ++k) d[k] += src[k] * bSend;
+            }
+    }
+    for (auto& b : buses)
+        if (! b->mute.load()) sumStrip (busD, *b, 1.0);
+    // FX return at unity into the print bus (Phase 1 return path)
+    for (int c = 0; c < 2; ++c)
+    {
+        auto* d = busD.getWritePointer (c);
+        const auto* src = fxReturn.getReadPointer (c);
+        for (int k = 0; k < n; ++k) d[k] += src[k];
+    }
+
+    const double masterGain = dbToGain (masterFaderDb.load());
+    // print tap for the print strip = its own post-fader signal (WET)
+    // Checked for the same mono asymmetry as the dry tap (Duke Stage C §3):
+    // none exists here — ChannelStrip builds postFader for a mono strip by
+    // splitting the mono source through the constant-power pan law, so both
+    // channels already carry the signal (identical at centre pan; a hard
+    // pan's silent side is intentional pan placement, not the dry-tap bug).
+    // No change: copying both postFader channels as-is preserves that.
+    {
+        auto& ps = strips[(size_t) printStripIndex];
+        printWetTap.copyFrom (0, 0, ps.postFader, 0, 0, n);
+        printWetTap.copyFrom (1, 0, ps.postFader, 1, 0, n);
+    }
+
+    // Master clip memory: count rising edges into clip on the print bus.
+    {
+        double pk = 0.0;
+        for (int c = 0; c < 2; ++c)
+        {
+            const auto* d = busD.getReadPointer (c);
+            for (int k = 0; k < n; ++k) pk = juce::jmax (pk, std::abs (d[k] * masterGain));
+        }
+        const bool clipped = pk >= 1.0;
+        if (clipped && ! wasMasterClipped) masterOverCount = masterOverCount.load() + 1;
+        if (clipped) masterClipFlag = true;
+        wasMasterClipped = clipped;
+    }
+
+    // printOut = bus * masterGain
+    for (int c = 0; c < juce::jmin (2, printOut.getNumChannels()); ++c)
+    {
+        auto* d = printOut.getWritePointer (c);
+        const auto* s = busD.getReadPointer (c);
+        for (int k = 0; k < n; ++k) d[k] = (float) (s[k] * masterGain);
+    }
+
+    // Master meter peaks (Stage B additive: per-channel peak of the print
+    // bus after the master fader, read by the face's master meters).
+    {
+        double pl = 0.0, pr = 0.0;
+        if (printOut.getNumChannels() > 0)
+        {
+            const auto* d = printOut.getReadPointer (0);
+            for (int k = 0; k < n; ++k) pl = juce::jmax (pl, (double) std::abs (d[k]));
+        }
+        if (printOut.getNumChannels() > 1)
+        {
+            const auto* d = printOut.getReadPointer (1);
+            for (int k = 0; k < n; ++k) pr = juce::jmax (pr, (double) std::abs (d[k]));
+        }
+        masterPeakL = pl; masterPeakR = pr;
+    }
+
+    // --- MONITOR bus: like print, but PRINT-ONLY strips excluded, solo
+    //     logic applied, then master MONO / DIM checks (monitor path only).
+    monitorD.clear();
+    for (int i = 0; i < numStrips; ++i)
+    {
+        if (i == idxCue) continue;
+        auto& s = strips[(size_t) i];
+        if (s.outputBus.load() >= 0) continue; // arrives via its bus below
+        if (isPrintOnly (i)) continue;
+        if (! monitorAudible (i, s)) continue;
+        if (mode == SoloMode::PFL && anySolo && s.solo.load())
+        {
+            // PFL: hear the soloed strip pre-fader
+            for (int c = 0; c < 2; ++c)
+            {
+                auto* d = monitorD.getWritePointer (c);
+                const auto* src = s.preFaderSend.getReadPointer (c);
+                for (int k = 0; k < n; ++k) d[k] += src[k];
+            }
+        }
+        else
+            sumStrip (monitorD, s, 1.0);
+    }
+    for (size_t bi = 0; bi < buses.size(); ++bi)
+    {
+        auto& b = *buses[bi];
+        bool anyMemberSolo = false;
+        for (int i = 0; i < numStrips; ++i)
+            if (strips[(size_t) i].outputBus.load() == (int) bi && strips[(size_t) i].solo.load()) anyMemberSolo = true;
+        if (! b.mute.load() && (! anySolo || anyMemberSolo || b.solo.load()))
+            sumStrip (monitorD, b, 1.0);
+    }
+
+    const double dimGain = monitorDim.load() ? dbToGain (-20.0) : 1.0;
+    const bool mono = monitorMono.load();
+    for (int k = 0; k < n; ++k)
+    {
+        double l = monitorD.getReadPointer (0)[k] * masterGain * dimGain;
+        double r = monitorD.getReadPointer (1)[k] * masterGain * dimGain;
+        if (mono) { const double m = (l + r) * 0.5; l = m; r = m; }
+        if (monitorOut.getNumChannels() > 0) monitorOut.getWritePointer (0)[k] = (float) l;
+        if (monitorOut.getNumChannels() > 1) monitorOut.getWritePointer (1)[k] = (float) r;
+    }
+    for (int c = 0; c < juce::jmin (2, cueOut.getNumChannels()); ++c)
+    {
+        auto* d = cueOut.getWritePointer (c);
+        const auto* s = cueOutD.getReadPointer (c);
+        for (int k = 0; k < n; ++k) d[k] = (float) s[k];
+    }
+
+    // --- print engine taps (lock-free push only, inside PrintEngine)
+    if (printEngine != nullptr && printEngine->isPrinting())
+        printEngine->pushBlock (printWetTap, printDryTap, n);
+
+    // --- CPU: buffer-time fraction, smoothed (EMA) + peak-held with decay
+    const double elapsed = juce::Time::highResolutionTicksToSeconds (
+                               juce::Time::getHighResolutionTicks() - t0);
+    const double budget = (double) n / sampleRate;
+    if (budget > 0.0)
+    {
+        const double frac = juce::jlimit (0.0, 4.0, elapsed / budget);
+        cpuSmoothed = cpuSmoothed.load() * 0.9 + frac * 0.1;
+        cpuPeak = juce::jmax (frac, cpuPeak.load() * 0.999);
+    }
+}
